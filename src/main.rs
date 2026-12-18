@@ -792,6 +792,7 @@ struct App {
     sel_end: Option<(usize, usize)>,
     last_click: Option<(Instant, usize, usize, u8)>,
     last_title: String,
+    last_win_size: (u32, u32),
     menu: Option<CtxMenu>,
     window: Option<Rc<Window>>,
     surface: Option<Surface<Rc<Window>, Rc<Window>>>,
@@ -1036,6 +1037,8 @@ match event {
 WindowEvent::CloseRequested => event_loop.exit(),
 WindowEvent::ModifiersChanged(m) => self.mods = m,
 WindowEvent::Resized(sz) => {
+if (sz.width, sz.height) == self.last_win_size { return; }
+self.last_win_size = (sz.width, sz.height);
 if self.root.is_none() && sz.width > 0 && sz.height > 0 {
     let pad2 = self.theme.padding * 2;
     let cols = ((sz.width as usize).saturating_sub(pad2) / self.cell_w).max(2);
@@ -1421,6 +1424,7 @@ sel_start: None,
 sel_end: None,
 last_click: None,
 last_title: String::new(),
+        last_win_size: (0, 0),
 menu: None,
 window: None,
 surface: None,
