@@ -1,0 +1,1421 @@
+use fontdue::{Font, FontSettings};
+use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use serde::Deserialize;
+use softbuffer::{Context, Surface};
+use std::{
+    collections::{HashMap, VecDeque},
+    env, fs,
+    io::{Read, Write},
+    num::NonZeroU32,
+    path::PathBuf,
+    process::{Command, Stdio},
+    rc::Rc,
+    sync::{Arc, Mutex},
+    thread,
+    time::Instant,
+};
+use vte::{Params, Parser, Perform};
+use winit::{
+    application::ApplicationHandler,
+    event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, WindowEvent},
+    event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
+    keyboard::{Key, NamedKey},
+    window::{Icon, Window, WindowId},
+};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const DEFAULT_BG: u32 = 0x111318;
+const DEFAULT_FG: u32 = 0xe5e7eb;
+const DEFAULT_CURSOR: u32 = 0xa1a1aa;
+const DEFAULT_ANSI: [u32; 16] = [
+    0x1e2028, 0xef4444, 0x22c55e, 0xeab308,
+    0x3b82f6, 0xa855f7, 0x06b6d4, 0xd1d5db,
+    0x6b7280, 0xf87171, 0x4ade80, 0xfacc15,
+    0x60a5fa, 0xc084fc, 0x22d3ee, 0xffffff,
+];
+
+#[derive(Clone, Default)]
+struct LaunchOpts {
+    workdir: Option<PathBuf>,
+    exec_cmd: Option<Vec<String>>,
+}
+
+fn parse_cli() -> LaunchOpts {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let mut opts = LaunchOpts::default();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "griTTY {VERSION} - Lightweight Rust terminal emulator\n\n\
+                     USAGE:\n  gritty [OPTIONS] [-e COMMAND [ARGS...]]\n\n\
+                     OPTIONS:\n  \
+                       -e, --command CMD...       Execute command instead of default shell\n  \
+                       --working-directory DIR    Start shell in DIR\n  \
+                       -h, --help                 Show this help message\n  \
+                       -v, --version              Show version\n\n\
+                     SHORTCUTS:\n  \
+                       Ctrl+Shift+E / O           Split vertical / horizontal\n  \
+                       Ctrl+Shift+W               Close active pane\n  \
+                       Ctrl+Shift+Arrows          Focus adjacent pane\n  \
+                       Ctrl+Shift+C / V           Copy / Paste clipboard\n  \
+                       Ctrl++ / Ctrl+- / Ctrl+0   Zoom font in / out / reset"
+                );
+                std::process::exit(0);
+            }
+            "-v" | "--version" => {
+                println!("griTTY {VERSION}");
+                std::process::exit(0);
+            }
+            "--working-directory" | "-d" if i + 1 < args.len() => {
+                opts.workdir = Some(PathBuf::from(&args[i + 1]));
+                i += 1;
+            }
+            "-e" | "--command" if i + 1 < args.len() => {
+                opts.exec_cmd = Some(args[i + 1..].to_vec());
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    opts
+}
+
+#[derive(Deserialize, Default)]
+struct RawConfig {
+    font_size: Option<f32>,
+    font_path: Option<String>,
+    padding: Option<usize>,
+    background: Option<String>,
+    foreground: Option<String>,
+    cursor: Option<String>,
+    palette: Option<Vec<String>>,
+}
+
+#[derive(Clone)]
+struct Theme {
+    font_size: f32,
+    base_font_size: f32,
+    font_path: Option<String>,
+    padding: usize,
+    bg: u32,
+    fg: u32,
+    cursor: u32,
+    ansi: [u32; 16],
+}
+
+fn parse_hex(s: &str) -> Option<u32> {
+    let clean = s.trim().trim_start_matches('#').trim_start_matches("0x");
+    if clean.len() == 6 {
+        u32::from_str_radix(clean, 16).ok()
+    } else {
+        None
+    }
+}
+
+fn load_xresources() -> HashMap<String, u32> {
+    let mut map = HashMap::new();
+    if let Ok(out) = Command::new("xrdb").arg("-query").output() {
+        for line in String::from_utf8_lossy(&out.stdout).lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if let Some(col) = parse_hex(v) {
+                    if let Some(key) = k.trim().rsplit('.').next() {
+                        map.insert(key.to_lowercase(), col);
+                    }
+                }
+            }
+        }
+    }
+    map
+}
+
+fn load_theme() -> Theme {
+    let xres = load_xresources();
+    let mut theme = Theme {
+        font_size: 16.0,
+        base_font_size: 16.0,
+        font_path: None,
+        padding: 8,
+        bg: *xres.get("background").unwrap_or(&DEFAULT_BG),
+        fg: *xres.get("foreground").unwrap_or(&DEFAULT_FG),
+        cursor: *xres.get("cursorcolor").unwrap_or(&DEFAULT_CURSOR),
+        ansi: DEFAULT_ANSI,
+    };
+    for i in 0..16 {
+        if let Some(&c) = xres.get(&format!("color{i}")) {
+            theme.ansi[i] = c;
+        }
+    }
+
+    let cfg_dir = env::var("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| {
+            PathBuf::from(env::var("HOME").unwrap_or_default()).join(".config")
+        })
+        .join("gritty");
+    let cfg_file = cfg_dir.join("gritty.toml");
+
+    if !cfg_file.exists() {
+        let _ = fs::create_dir_all(&cfg_dir);
+        let sample = concat!(
+            "# griTTY Terminal Config (overrides ~/.Xresources)\n",
+            "font_size = 16.0\n",
+            "padding = 8\n",
+            "# background = \"#111318\"\n",
+            "# foreground = \"#e5e7eb\"\n",
+            "# cursor = \"#a1a1aa\"\n",
+        );
+        let _ = fs::write(&cfg_file, sample);
+    }
+
+    if let Ok(text) = fs::read_to_string(&cfg_file) {
+        if let Ok(raw) = toml::from_str::<RawConfig>(&text) {
+            if let Some(fs) = raw.font_size {
+                let clamped = fs.clamp(8.0, 48.0);
+                theme.font_size = clamped;
+                theme.base_font_size = clamped;
+            }
+            if raw.font_path.is_some() {
+                theme.font_path = raw.font_path;
+            }
+            if let Some(p) = raw.padding {
+                theme.padding = p.min(64);
+            }
+            if let Some(c) = raw.background.as_deref().and_then(parse_hex) {
+                theme.bg = c;
+            }
+            if let Some(c) = raw.foreground.as_deref().and_then(parse_hex) {
+                theme.fg = c;
+            }
+            if let Some(c) = raw.cursor.as_deref().and_then(parse_hex) {
+                theme.cursor = c;
+            }
+            if let Some(pal) = raw.palette {
+                for (i, hex) in pal.iter().take(16).enumerate() {
+                    if let Some(c) = parse_hex(hex) {
+                        theme.ansi[i] = c;
+                    }
+                }
+            }
+        }
+    }
+    theme
+}
+
+fn color_256(idx: u16, ansi: &[u32; 16]) -> u32 {
+    match idx {
+        0..=15 => ansi[idx as usize],
+        16..=231 => {
+            let n = idx - 16;
+            let r = if n / 36 == 0 { 0 } else { (n / 36) * 40 + 55 } as u32;
+            let g = if (n % 36) / 6 == 0 { 0 } else { ((n % 36) / 6) * 40 + 55 } as u32;
+            let b = if n % 6 == 0 { 0 } else { (n % 6) * 40 + 55 } as u32;
+            (r << 16) | (g << 8) | b
+        }
+        232..=255 => {
+            let v = ((idx - 232) * 10 + 8) as u32;
+            (v << 16) | (v << 8) | v
+        }
+        _ => ansi[7],
+    }
+}
+
+fn rgb_u32(r: u16, g: u16, b: u16) -> u32 {
+    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+}
+
+#[derive(Clone, Copy)]
+struct Cell {
+    ch: char,
+    fg: u32,
+    bg: u32,
+}
+
+struct TermState {
+    cols: usize,
+    rows: usize,
+    grid: Vec<Vec<Cell>>,
+    alt_grid: Option<Vec<Vec<Cell>>>,
+    saved_cursor: (usize, usize),
+    scrollback: VecDeque<Vec<Cell>>,
+    scroll_offset: usize,
+    cx: usize,
+    cy: usize,
+    fg: u32,
+    bg: u32,
+    inverse: bool,
+    title: Option<String>,
+    theme: Theme,
+}
+
+impl TermState {
+    fn blank(&self) -> Cell {
+        Cell { ch: ' ', fg: self.theme.fg, bg: self.theme.bg }
+    }
+
+    fn new(cols: usize, rows: usize, theme: Theme) -> Self {
+        let blank = Cell { ch: ' ', fg: theme.fg, bg: theme.bg };
+        let (fg, bg) = (theme.fg, theme.bg);
+        Self {
+            cols,
+            rows,
+            grid: vec![vec![blank; cols]; rows],
+            alt_grid: None,
+            saved_cursor: (0, 0),
+            scrollback: VecDeque::new(),
+            scroll_offset: 0,
+            cx: 0,
+            cy: 0,
+            fg,
+            bg,
+            inverse: false,
+            title: None,
+            theme,
+        }
+    }
+
+    fn visible_line(&self, r: usize) -> Option<&Vec<Cell>> {
+        if self.alt_grid.is_some() || self.scroll_offset == 0 {
+            self.grid.get(r)
+        } else if r < self.scroll_offset {
+            self.scrollback
+                .len()
+                .checked_sub(self.scroll_offset - r)
+                .and_then(|idx| self.scrollback.get(idx))
+        } else {
+            self.grid.get(r - self.scroll_offset)
+        }
+    }
+
+    fn word_bounds(&self, col: usize, row: usize) -> Option<((usize, usize), (usize, usize))> {
+        let line = self.visible_line(row)?;
+        if col >= line.len() {
+            return None;
+        }
+        let is_word = |ch: char| ch.is_alphanumeric() || "_-./~:@".contains(ch);
+        if !is_word(line[col].ch) {
+            return Some(((col, row), (col, row)));
+        }
+        let mut c0 = col;
+        while c0 > 0 && is_word(line[c0 - 1].ch) {
+            c0 -= 1;
+        }
+        let mut c1 = col;
+        while c1 + 1 < line.len() && is_word(line[c1 + 1].ch) {
+            c1 += 1;
+        }
+        Some(((c0, row), (c1, row)))
+    }
+
+    fn extract_selection(&self, a: (usize, usize), b: (usize, usize)) -> String {
+        let (start, end) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
+        let mut lines = Vec::new();
+        for r in start.1..=end.1.min(self.rows - 1) {
+            let Some(line) = self.visible_line(r) else { continue };
+            let c0 = if r == start.1 { start.0 } else { 0 };
+
+
+let c1 = if r == end.1 {
+end.0.min(line.len().saturating_sub(1))
+} else {
+line.len().saturating_sub(1)
+};
+if c0 <= c1 && c0 < line.len() {
+let s: String = line[c0..=c1].iter().map(|cell| cell.ch).collect();
+lines.push(s.trim_end().to_string());
+}
+}
+lines.join("\n")
+}
+fn resize(&mut self, cols: usize, rows: usize) {
+let (cols, rows) = (cols.max(2), rows.max(2));
+if cols == self.cols && rows == self.rows {
+return;
+}
+let mut ng = vec![vec![self.blank(); cols]; rows];
+for r in 0..rows.min(self.rows) {
+for c in 0..cols.min(self.cols) {
+ng[r][c] = self.grid[r][c];
+}
+}
+self.cols = cols;
+self.rows = rows;
+self.grid = ng;
+self.cx = self.cx.min(cols - 1);
+self.cy = self.cy.min(rows - 1);
+}
+fn newline(&mut self) {
+if self.cy + 1 >= self.rows {
+let top = self.grid.remove(0);
+if self.alt_grid.is_none() {
+self.scrollback.push_back(top);
+}
+self.grid.push(vec![self.blank(); self.cols]);
+} else {
+self.cy += 1;
+}
+}
+}
+impl Perform for TermState {
+    fn print(&mut self, c: char) {
+        self.scroll_offset = 0;
+        if self.cx >= self.cols {
+            self.cx = 0;
+            self.newline();
+        }
+        let (fg, bg) = if self.inverse { (self.bg, self.fg) } else { (self.fg, self.bg) };
+        self.grid[self.cy][self.cx] = Cell { ch: c, fg, bg };
+        self.cx += 1;
+    }
+
+    fn execute(&mut self, byte: u8) {
+        match byte {
+            b'\n' => self.newline(),
+            b'\r' => self.cx = 0,
+            0x08 => self.cx = self.cx.saturating_sub(1),
+            b'\t' => self.cx = ((self.cx / 8 + 1) * 8).min(self.cols - 1),
+            _ => {}
+        }
+    }
+
+    fn osc_dispatch(&mut self, params: &[&[u8]], _: bool) {
+        if params.len() >= 2 && (params[0] == b"0" || params[0] == b"2") {
+            if let Ok(t) = std::str::from_utf8(params[1]) {
+                self.title = Some(t.to_string());
+            }
+        }
+    }
+
+    fn csi_dispatch(&mut self, params: &Params, intermediates: &[u8], _: bool, action: char) {
+        let p: Vec<u16> = params.iter().map(|s| s[0]).collect();
+        let first = p.first().copied().unwrap_or(0);
+        let blank = self.blank();
+
+        if intermediates == [b'?'] {
+            if matches!(first, 1049 | 47 | 1047) {
+                match action {
+                    'h' if self.alt_grid.is_none() => {
+                        let old = std::mem::replace(&mut self.grid, vec![vec![blank; self.cols]; self.rows]);
+                        self.alt_grid = Some(old);
+                        self.saved_cursor = (self.cx, self.cy);
+                        self.cx = 0;
+                        self.cy = 0;
+                        self.scroll_offset = 0;
+                    }
+                    'l' => {
+                        if let Some(orig) = self.alt_grid.take() {
+                            self.grid = orig;
+                            self.resize(self.cols, self.rows);
+                            self.cx = self.saved_cursor.0.min(self.cols - 1);
+                            self.cy = self.saved_cursor.1.min(self.rows - 1);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            return;
+        }
+
+        match action {
+            'A' => self.cy = self.cy.saturating_sub(first.max(1) as usize),
+            'B' => self.cy = (self.cy + first.max(1) as usize).min(self.rows - 1),
+            'C' => self.cx = (self.cx + first.max(1) as usize).min(self.cols - 1),
+            'D' => self.cx = self.cx.saturating_sub(first.max(1) as usize),
+            'G' => self.cx = (first.max(1) as usize - 1).min(self.cols - 1),
+            'H' | 'f' => {
+                let r = p.first().copied().unwrap_or(1).max(1) as usize - 1;
+                let c = p.get(1).copied().unwrap_or(1).max(1) as usize - 1;
+                self.cy = r.min(self.rows - 1);
+                self.cx = c.min(self.cols - 1);
+            }
+            'J' => match first {
+                2 | 3 => {
+                    if first == 3 {
+                        self.scrollback.clear();
+                        self.scroll_offset = 0;
+                    }
+                    self.grid = vec![vec![blank; self.cols]; self.rows];
+                    self.cx = 0;
+                    self.cy = 0;
+                }
+                0 => {
+                    for c in self.cx..self.cols {
+                        self.grid[self.cy][c] = blank;
+                    }
+                    for r in (self.cy + 1)..self.rows {
+                        self.grid[r] = vec![blank; self.cols];
+                    }
+                }
+                _ => {}
+            },
+            'K' => match first {
+                0 => for c in self.cx..self.cols {
+                    self.grid[self.cy][c] = blank;
+                },
+                1 => for c in 0..=self.cx.min(self.cols - 1) {
+                    self.grid[self.cy][c] = blank;
+                },
+                2 => self.grid[self.cy] = vec![blank; self.cols],
+                _ => {}
+            },
+            'm' => {
+                if p.is_empty() {
+                    self.fg = self.theme.fg;
+                    self.bg = self.theme.bg;
+                    self.inverse = false;
+                    return;
+                }
+                let mut i = 0;
+                while i < p.len() {
+                    match p[i] {
+                        0 => {
+                            self.fg = self.theme.fg;
+                            self.bg = self.theme.bg;
+                            self.inverse = false;
+                        }
+                        7 => self.inverse = true,
+                        27 => self.inverse = false,
+                        30..=37 => self.fg = self.theme.ansi[(p[i] - 30) as usize],
+                        38 if p.get(i + 1) == Some(&5) && p.len() > i + 2 => {
+                            self.fg = color_256(p[i + 2], &self.theme.ansi);
+                            i += 2;
+                        }
+                        38 if p.get(i + 1) == Some(&2) && p.len() > i + 4 => {
+                            self.fg = rgb_u32(p[i + 2], p[i + 3], p[i + 4]);
+                            i += 4;
+                        }
+                        39 => self.fg = self.theme.fg,
+                        40..=47 => self.bg = self.theme.ansi[(p[i] - 40) as usize],
+                        48 if p.get(i + 1) == Some(&5) && p.len() > i + 2 => {
+                            self.bg = color_256(p[i + 2], &self.theme.ansi);
+                            i += 2;
+                        }
+                        48 if p.get(i + 1) == Some(&2) && p.len() > i + 4 => {
+                            self.bg = rgb_u32(p[i + 2], p[i + 3], p[i + 4]);
+                            i += 4;
+                        }
+                        49 => self.bg = self.theme.bg,
+                        90..=97 => self.fg = self.theme.ansi[(p[i] - 90 + 8) as usize],
+                        100..=107 => self.bg = self.theme.ansi[(p[i] - 100 + 8) as usize],
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Rect {
+    x: usize,
+    y: usize,
+    w: usize,
+    h: usize,
+}
+
+struct Pane {
+    id: usize,
+    state: Arc<Mutex<TermState>>,
+    writer: Box<dyn Write + Send>,
+    master: Box<dyn MasterPty + Send>,
+    rect: Rect,
+}
+
+impl Pane {
+    fn spawn(id: usize, theme: &Theme, opts: &LaunchOpts, proxy: EventLoopProxy<(usize, bool)>) -> Self {
+        let pty_sys = native_pty_system();
+        let sz = PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 };
+        let pair = pty_sys.openpty(sz).unwrap();
+
+        let mut cmd = if let Some(args) = &opts.exec_cmd {
+            let mut c = CommandBuilder::new(&args[0]);
+            for a in &args[1..] {
+                c.arg(a);
+            }
+            c
+        } else {
+            let shell = env::var("SHELL").unwrap_or_else(|_| "/bin/bash".into());
+            CommandBuilder::new(shell)
+        };
+        if let Some(dir) = &opts.workdir {
+            cmd.cwd(dir);
+        }
+        cmd.env("TERM", "xterm-256color");
+        cmd.env("COLORTERM", "truecolor");
+        let _ = pair.slave.spawn_command(cmd).unwrap();
+
+        let state = Arc::new(Mutex::new(TermState::new(80, 24, theme.clone())));
+        let st_bg = state.clone();
+        let mut reader = pair.master.try_clone_reader().unwrap();
+        let writer = pair.master.take_writer().unwrap();
+
+        thread::spawn(move || {
+            let mut parser = Parser::new();
+            let mut buf = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut buf) {
+                if n == 0 {
+                    break;
+                }
+                {
+                    let mut st = st_bg.lock().unwrap();
+                    for &b in &buf[..n] {
+                        parser.advance(&mut *st, b);
+                    }
+                }
+                let _ = proxy.send_event((id, false));
+            }
+            let _ = proxy.send_event((id, true));
+        });
+
+        Self {
+            id,
+            state,
+            writer,
+            master: pair.master,
+            rect: Rect { x: 0, y: 0, w: 800, h: 500 },
+        }
+    }
+}
+
+enum Node {
+    Leaf(Pane),
+    Split {
+        vertical: bool,
+        a: Box<Node>,
+        b: Box<Node>,
+    },
+}
+
+impl Node {
+    fn layout(&mut self, r: Rect, pad: usize, cw: usize, ch: usize) {
+        match self {
+            Node::Leaf(p) => {
+                p.rect = r;
+                let cols = (r.w.saturating_sub(pad * 2) / cw).max(2);
+                let rows = (r.h.saturating_sub(pad * 2) / ch).max(2);
+                p.state.lock().unwrap().resize(cols, rows);
+                let _ = p.master.resize(PtySize {
+                    rows: rows as u16,
+                    cols: cols as u16,
+                    pixel_width: 0,
+                    pixel_height: 0,
+                });
+            }
+            Node::Split { vertical, a, b } => {
+                let gap = 2;
+                if *vertical {
+                    let w1 = r.w.saturating_sub(gap) / 2;
+                    let w2 = r.w.saturating_sub(gap + w1);
+                    a.layout(Rect { x: r.x, y: r.y, w: w1, h: r.h }, pad, cw, ch);
+                    b.layout(Rect { x: r.x + w1 + gap, y: r.y, w: w2, h: r.h }, pad, cw, ch);
+                } else {
+                    let h1 = r.h.saturating_sub(gap) / 2;
+                    let h2 = r.h.saturating_sub(gap + h1);
+                    a.layout(Rect { x: r.x, y: r.y, w: r.w, h: h1 }, pad, cw, ch);
+                    b.layout(Rect { x: r.x, y: r.y + h1 + gap, w: r.w, h: h2 }, pad, cw, ch);
+                }
+            }
+        }
+    }
+
+    fn find_mut(&mut self, id: usize) -> Option<&mut Pane> {
+        match self {Node::Leaf(p) if p.id == id => Some(p),
+Node::Leaf(_) => None,
+Node::Split { a, b, .. } => a.find_mut(id).or_else(|| b.find_mut(id)),
+}
+}
+fn collect_panes<'a>(&'a self, out: &mut Vec<&'a Pane>) {
+match self {
+Node::Leaf(p) => out.push(p),
+Node::Split { a, b, .. } => {
+a.collect_panes(out);
+b.collect_panes(out);
+}
+}
+}
+fn split_pane(
+&mut self,
+target: usize,
+vertical: bool,
+new_id: usize,
+theme: &Theme,
+proxy: &EventLoopProxy<(usize, bool)>,
+) -> bool {
+if let Node::Leaf(p) = self {
+if p.id == target {
+let default_opts = LaunchOpts::default();
+let placeholder = Node::Leaf(Pane::spawn(new_id, theme, &default_opts, proxy.clone()));
+let old = std::mem::replace(self, placeholder);
+let second = Node::Leaf(Pane::spawn(new_id, theme, &default_opts, proxy.clone()));
+*self = Node::Split { vertical, a: Box::new(old), b: Box::new(second) };
+return true;
+}
+return false;
+}
+if let Node::Split { a, b, .. } = self {
+return a.split_pane(target, vertical, new_id, theme, proxy)
+|| b.split_pane(target, vertical, new_id, theme, proxy);
+}
+false
+}
+fn first_id(&self) -> usize {
+match self {
+Node::Leaf(p) => p.id,
+Node::Split { a, .. } => a.first_id(),
+}
+}
+}
+fn close_pane(node: Node, target: usize) -> (Option<Node>, bool) {
+match node {
+Node::Leaf(p) if p.id == target => (None, true),
+Node::Leaf(p) => (Some(Node::Leaf(p)), false),
+Node::Split { vertical, a, b } => {
+let (na, done_a) = close_pane(*a, target);
+if done_a {
+return match na {
+Some(left) => (Some(Node::Split { vertical, a: Box::new(left), b }), true),
+None => (Some(*b), true),
+};
+}
+let (nb, done_b) = close_pane(*b, target);
+if done_b {
+return match nb {
+Some(right) => (Some(Node::Split { vertical, a: na.map(Box::new).unwrap(), b: Box::new(right) }), true),
+None => (na, true),
+};
+}
+(Some(Node::Split { vertical, a: Box::new(na.unwrap()), b: Box::new(nb.unwrap()) }), false)
+}
+}
+}
+fn set_xclip(selection: &str, text: &str) {
+    if text.is_empty() {
+        return;
+    }
+    let child = Command::new("xclip")
+        .args(["-i", "-selection", selection])
+        .stdin(Stdio::piped())
+        .spawn();
+    if let Ok(mut ch) = child {
+        if let Some(mut stdin) = ch.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+    }
+}
+
+fn load_mono_font(custom: Option<&str>) -> Font {
+    let defaults = [
+        "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
+        "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
+        "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
+        "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
+    ];
+    for path in custom.into_iter().chain(defaults) {
+        if let Ok(bytes) = fs::read(path) {
+            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+                return font;
+            }
+        }
+    }
+    panic!("No monospace .ttf font found");
+}
+
+fn make_window_icon() -> Option<Icon> {
+    let (w, h) = (32u32, 32u32);
+    let mut rgba = vec![0u8; (w * h * 4) as usize];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = ((y * w + x) * 4) as usize;
+            let border = x < 2 || x >= w - 2 || y < 2 || y >= h - 2;
+            let chevron = (x >= 7 && x <= 13)
+                && ((y as i32 - 16).abs() == (x as i32 - 13).abs());
+            let bar = (y >= 20 && y <= 22) && (x >= 16 && x <= 24);
+            let col = if border {
+                [0x71, 0x71, 0x7a, 0xff]
+            } else if chevron {
+                [0xa1, 0xa1, 0xaa, 0xff]
+            } else if bar {
+                [0xe5, 0xe7, 0xeb, 0xff]
+            } else {
+                [0x11, 0x13, 0x18, 0xff]
+            };
+            rgba[idx..idx + 4].copy_from_slice(&col);
+        }
+    }
+    Icon::from_rgba(rgba, w, h).ok()
+}
+
+fn is_sel(a: Option<(usize, usize)>, b: Option<(usize, usize)>, c: usize, r: usize) -> bool {
+    let (Some(a), Some(b)) = (a, b) else { return false };
+    if a == b {
+        return false;
+    }
+    let (start, end) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
+    (r, c) >= (start.1, start.0) && (r, c) <= (end.1, end.0)
+}
+
+struct CtxMenu {
+    x: usize,
+    y: usize,
+    hover: Option<usize>,
+}
+
+const MENU_ITEMS: [(&str, &str); 5] = [
+    ("Copy", "Ctrl+Shift+C"),
+    ("Paste", "Ctrl+Shift+V"),
+    ("Split Vertical", "Ctrl+Shift+E"),
+    ("Split Horizontal", "Ctrl+Shift+O"),
+    ("Close Pane", "Ctrl+Shift+W"),
+];
+const MENU_W: usize = 215;
+const MENU_ROW_H: usize = 26;
+
+struct App {
+    root: Option<Node>,
+    active_id: usize,
+    next_id: usize,
+    proxy: EventLoopProxy<(usize, bool)>,
+    font: Font,
+    theme: Theme,
+    cell_w: usize,
+    cell_h: usize,
+    mods: Modifiers,
+    cursor_px: (usize, usize),
+    selecting: bool,
+    scrollbar_drag: bool,
+    sel_start: Option<(usize, usize)>,
+    sel_end: Option<(usize, usize)>,
+    last_click: Option<(Instant, usize, usize, u8)>,
+    last_title: String,
+    menu: Option<CtxMenu>,
+    window: Option<Rc<Window>>,
+    surface: Option<Surface<Rc<Window>, Rc<Window>>>,
+}
+
+impl App {
+    fn set_zoom(&mut self, new_size: f32) {
+        self.theme.font_size = new_size.clamp(8.0, 48.0);
+        let (metrics, _) = self.font.rasterize('M', self.theme.font_size);
+        self.cell_w = metrics.advance_width.ceil() as usize;
+        self.cell_h = (self.theme.font_size * 1.25).ceil() as usize;
+        self.relayout();
+    }
+
+    fn relayout(&mut self) {
+        let Some(win) = &self.window else { return };
+        let sz = win.inner_size();
+        if let Some(root) = &mut self.root {
+            let full = Rect { x: 0, y: 0, w: sz.width as usize, h: sz.height as usize };
+            root.layout(full, self.theme.padding, self.cell_w, self.cell_h);
+        }
+    }
+
+    fn render(&mut self) {
+        let (Some(win), Some(surf), Some(root)) = (&self.window, &mut self.surface, &self.root) else {
+            return;
+        };
+        let size = win.inner_size();
+        let (w, h) = (size.width as usize, size.height as usize);
+        if w == 0 || h == 0 {
+            return;
+        }
+        let (Some(nw), Some(nh)) = (NonZeroU32::new(size.width), NonZeroU32::new(size.height)) else {
+            return;
+        };
+        let _ = surf.resize(nw, nh);
+        let Ok(mut buf) = surf.buffer_mut() else { return };
+        buf.fill(0x27272a);
+
+        let mut panes = Vec::new();
+        root.collect_panes(&mut panes);
+        let multi = panes.len() > 1;
+        let pad = self.theme.padding;
+
+        for p in panes {
+            let active = p.id == self.active_id;
+            let r = p.rect;
+            for py in r.y..(r.y + r.h).min(h) {
+                for px in r.x..(r.x + r.w).min(w) {
+                    let is_border = multi && (px == r.x || px + 1 == r.x + r.w || py == r.y || py + 1 == r.y + r.h);
+                    buf[py * w + px] = if is_border && active { 0x71717a } else { self.theme.bg };
+                }
+            }
+
+            let st = p.state.lock().unwrap();
+            if active {
+                let desired = st.title.clone().unwrap_or_else(|| "griTTY".into());
+                if desired != self.last_title {
+                    win.set_title(&desired);
+                    self.last_title = desired;
+                }
+            }
+
+            let sb_len = st.scrollback.len();
+            if st.alt_grid.is_none() && sb_len > 0 && r.w > 12 && r.h > 12 {
+                let sb_w = 6;
+                let sb_x = r.x + r.w - sb_w - 2;
+                let track_y = r.y + 2;
+                let track_h = r.h - 4;
+                let total = sb_len + st.rows;
+                let thumb_h = ((st.rows * track_h) / total).max(20).min(track_h);
+                let travel = track_h - thumb_h;
+                let thumb_y = track_y + ((sb_len - st.scroll_offset) * travel) / sb_len.max(1);
+                for py in track_y..(track_y + track_h).min(h) {
+                    for px in sb_x..(sb_x + sb_w).min(w) {
+                        let in_thumb = py >= thumb_y && py < thumb_y + thumb_h;
+                        buf[py * w + px] = if in_thumb { 0x71717a } else { 0x27272a };
+                    }
+                }
+            }
+
+            for row in 0..st.rows {
+                let Some(line) = st.visible_line(row) else { continue };
+                for col in 0..st.cols.min(line.len()) {
+                    let cell = line[col];
+                    let selected = active && is_sel(self.sel_start, self.sel_end, col, row);
+                    let is_cursor = active && st.scroll_offset == 0 && row == st.cy && col == st.cx;
+                    let bg = if selected {
+                        0x52525b
+                    } else if is_cursor {
+                        self.theme.cursor
+                    } else {
+                        cell.bg
+                    };
+                    let fg = if selected {
+                        0xffffff
+                    } else if is_cursor {
+                        self.theme.bg
+                    } else {
+                        cell.fg
+                    };
+                    let px0 = r.x + pad + col * self.cell_w;
+                    let py0 = r.y + pad + row * self.cell_h;
+
+                    if bg != self.theme.bg {
+                        for dy in 0..self.cell_h {
+                            for dx in 0..self.cell_w {
+                                if px0 + dx < r.x + r.w && py0 + dy < r.y + r.h {
+                                    buf[(py0 + dy) * w + (px0 + dx)] = bg;
+                                }
+                            }
+                        }
+                    }
+                    if cell.ch != ' ' {
+                        let (metrics, bitmap) = self.font.rasterize(cell.ch, self.theme.font_size);
+                        let gx = px0 as i32 + metrics.xmin;
+                        let gy = py0 as i32 + (self.cell_h as i32 - 4)
+                            - metrics.height as i32
+                            - metrics.ymin;
+                        for by in 0..metrics.height {
+                            for bx in 0..metrics.width {
+                                let a = bitmap[by * metrics.width + bx] as u32;
+                                if a == 0 {
+                                    continue;
+                                }
+                                let (tx, ty) = (gx + bx as i32, gy + by as i32);
+                                if tx >= 0 && ty >= 0 && (tx as usize) < (r.x + r.w).min(w) && (ty as usize) < (r.y + r.h).min(h) {
+                                    let idx = (ty as usize) * w + (tx as usize);
+                                    buf[idx] = blend(buf[idx], fg, a);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Some(m) = &self.menu {
+            let mh = MENU_ITEMS.len() * MENU_ROW_H + 8;
+            let mx = m.x.min(w.saturating_sub(MENU_W + 2));
+            let my = m.y.min(h.saturating_sub(mh + 2));
+            for dy in 0..mh {
+                for dx in 0..MENU_W {
+                    let border = dx == 0 || dx + 1 == MENU_W || dy == 0 || dy + 1 == mh;
+                    buf[(my + dy) * w + (mx + dx)] = if border { 0x71717a } else { 0x18181b };
+                }
+            }
+            for (idx, (label, shortcut)) in MENU_ITEMS.iter().enumerate() {
+                let ry = my + 4 + idx * MENU_ROW_H;
+                if m.hover == Some(idx) {
+                    for dy in 0..MENU_ROW_H {
+                        for dx in 2..(MENU_W - 2) {
+                            buf[(ry + dy) * w + (mx + dx)] = 0x3f3f46;
+                        }
+                    }
+                }
+                let mut cx = mx + 10;
+                for ch in label.chars() {
+                    if ch != ' ' {let (met, bmp) = self.font.rasterize(ch, 13.5);
+let gx = cx as i32 + met.xmin;
+let gy = ry as i32 + 18 - met.height as i32 - met.ymin;
+for by in 0..met.height {
+for bx in 0..met.width {
+let a = bmp[by * met.width + bx] as u32;
+if a > 0 && gx + bx as i32 >= 0 && gy + by as i32 >= 0 {
+let p = (gy as usize + by) * w + (gx as usize + bx);
+buf[p] = blend(buf[p], 0xffffff, a);
+}
+}
+}
+}
+cx += 8;
+}
+let mut sx = mx + MENU_W - 10 - shortcut.len() * 7;
+for ch in shortcut.chars() {
+let (met, bmp) = self.font.rasterize(ch, 11.5);
+let gx = sx as i32 + met.xmin;
+let gy = ry as i32 + 17 - met.height as i32 - met.ymin;
+for by in 0..met.height {
+for bx in 0..met.width {
+let a = bmp[by * met.width + bx] as u32;
+if a > 0 && gx + bx as i32 >= 0 && gy + by as i32 >= 0 {
+let p = (gy as usize + by) * w + (gx as usize + bx);
+buf[p] = blend(buf[p], 0x9ca3af, a);
+}
+}
+}
+sx += 7;
+}
+}
+}
+let _ = buf.present();
+}
+}
+fn blend(bg: u32, fg: u32, a: u32) -> u32 {
+let inv = 255 - a;
+let r = (((fg >> 16) & 0xff) * a + ((bg >> 16) & 0xff) * inv) / 255;
+let g = (((fg >> 8) & 0xff) * a + ((bg >> 8) & 0xff) * inv) / 255;
+let b = ((fg & 0xff) * a + (bg & 0xff) * inv) / 255;
+(r << 16) | (g << 8) | b
+}
+impl ApplicationHandler<(usize, bool)> for App {
+fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+if self.window.is_none() {
+let attrs = Window::default_attributes()
+.with_title("griTTY")
+.with_window_icon(make_window_icon())
+.with_inner_size(winit::dpi::LogicalSize::new(920.0, 560.0));
+let win = Rc::new(event_loop.create_window(attrs).unwrap());
+let ctx = Context::new(win.clone()).unwrap();
+let surf = Surface::new(&ctx, win.clone()).unwrap();
+self.window = Some(win);
+self.surface = Some(surf);
+self.relayout();
+}
+}
+fn user_event(&mut self, event_loop: &ActiveEventLoop, (id, exited): (usize, bool)) {
+if exited {
+if let Some(root) = self.root.take() {
+let (next_root, _) = close_pane(root, id);
+match next_root {
+Some(nr) => {
+if self.active_id == id {
+self.active_id = nr.first_id();
+}
+self.root = Some(nr);
+self.relayout();
+}
+None => {
+event_loop.exit();
+return;
+}
+}
+}
+}
+if let Some(w) = &self.window {
+w.request_redraw();
+}
+}
+fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+match event {
+WindowEvent::CloseRequested => event_loop.exit(),
+WindowEvent::ModifiersChanged(m) => self.mods = m,
+WindowEvent::Resized(_) => {
+self.relayout();
+if let Some(w) = &self.window {
+w.request_redraw();
+}
+}
+WindowEvent::CursorMoved { position, .. } => {
+let (px, py) = (position.x.max(0.0) as usize, position.y.max(0.0) as usize);
+self.cursor_px = (px, py);
+if self.scrollbar_drag {
+if let Some(root) = &mut self.root {
+if let Some(p) = root.find_mut(self.active_id) {
+let mut st = p.state.lock().unwrap();
+let sb_len = st.scrollback.len();
+if sb_len > 0 && p.rect.h > 12 {
+let track_y = p.rect.y + 2;
+let track_h = p.rect.h - 4;
+let rel_y = py.saturating_sub(track_y).min(track_h);
+let frac = 1.0 - (rel_y as f32 / track_h as f32);
+st.scroll_offset = ((frac * sb_len as f32).round() as usize).min(sb_len);
+}
+}
+}
+if let Some(w) = &self.window { w.request_redraw(); }
+return;
+}
+if let (Some(m), Some(win)) = (&mut self.menu, &self.window) {
+let sz = win.inner_size();
+let mh = MENU_ITEMS.len() * MENU_ROW_H + 8;
+let mx = m.x.min((sz.width as usize).saturating_sub(MENU_W + 2));
+let my = m.y.min((sz.height as usize).saturating_sub(mh + 2));
+let old = m.hover;
+if px >= mx && px < mx + MENU_W && py >= my + 4 && py < my + 4 + MENU_ITEMS.len() * MENU_ROW_H {
+m.hover = Some((py - (my + 4)) / MENU_ROW_H);
+} else {
+m.hover = None;
+}
+if old != m.hover { win.request_redraw(); }
+return;
+}
+if self.selecting {
+if let Some(root) = &mut self.root {
+if let Some(p) = root.find_mut(self.active_id) {
+let st = p.state.lock().unwrap();
+let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
+let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
+self.sel_end = Some((c, r));
+}
+}
+if let Some(w) = &self.window {
+w.request_redraw();
+}
+}
+}
+WindowEvent::MouseInput { state, button, .. } => match (button, state) {
+(MouseButton::Right, ElementState::Pressed) => {
+let (px, py) = self.cursor_px;
+self.menu = Some(CtxMenu { x: px, y: py, hover: None });
+if let Some(w) = &self.window { w.request_redraw(); }
+}
+(MouseButton::Left, ElementState::Pressed) => {
+if let Some(m) = self.menu.take() {
+if let Some(idx) = m.hover {
+match idx {
+0 => {
+if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, &mut self.root) {
+if a != b {
+if let Some(p) = root.find_mut(self.active_id) {
+let txt = p.state.lock().unwrap().extract_selection(a, b);
+set_xclip("clipboard", &txt);
+}
+}
+}
+}
+1 => {
+if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "clipboard"]).output() {
+if let Some(root) = &mut self.root {
+if let Some(p) = root.find_mut(self.active_id) {
+let _ = p.writer.write_all(&o.stdout);
+let _ = p.writer.flush();
+}
+}
+}
+}
+2 | 3 => {
+let vert = idx == 2;
+let new_id = self.next_id;
+self.next_id += 1;
+if let Some(root) = &mut self.root {
+if root.split_pane(self.active_id, vert, new_id, &self.theme, &self.proxy) {
+self.active_id = new_id;
+self.sel_start = None;
+self.sel_end = None;
+}
+}
+self.relayout();
+}
+4 => {
+if let Some(root) = self.root.take() {
+let (next_root, _) = close_pane(root, self.active_id);
+match next_root {
+Some(nr) => { self.active_id = nr.first_id(); self.root = Some(nr); self.relayout(); }
+None => event_loop.exit(),
+}
+}
+}
+_ => {}
+}
+}
+if let Some(w) = &self.window { w.request_redraw(); }
+return;
+}
+let (px, py) = self.cursor_px;
+if let Some(root) = &self.root {
+let mut panes = Vec::new();
+root.collect_panes(&mut panes);
+for p in panes {
+if px >= p.rect.x && px < p.rect.x + p.rect.w && py >= p.rect.y && py < p.rect.y + p.rect.h {
+self.active_id = p.id;
+let mut st = p.state.lock().unwrap();
+if st.alt_grid.is_none() && !st.scrollback.is_empty() && px + 10 >= p.rect.x + p.rect.w {
+self.scrollbar_drag = true;
+let track_y = p.rect.y + 2;
+let track_h = p.rect.h.saturating_sub(4).max(1);
+let rel_y = py.saturating_sub(track_y).min(track_h);
+let frac = 1.0 - (rel_y as f32 / track_h as f32);
+let sb_len = st.scrollback.len();
+st.scroll_offset = ((frac * sb_len as f32).round() as usize).min(sb_len);
+break;
+}
+let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
+let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
+let now = Instant::now();
+let count = match self.last_click {
+Some((t, lc, lr, cnt)) if now.duration_since(t).as_millis() < 400 && lc == c && lr == r => (cnt % 3) + 1,
+_ => 1,
+};
+self.last_click = Some((now, c, r, count));
+if count == 2 {
+if let Some((a, b)) = st.word_bounds(c, r) {
+self.sel_start = Some(a);
+self.sel_end = Some(b);
+set_xclip("primary", &st.extract_selection(a, b));
+}
+} else if count == 3 {
+let (a, b) = ((0, r), (st.cols - 1, r));
+self.sel_start = Some(a);
+self.sel_end = Some(b);
+set_xclip("primary", &st.extract_selection(a, b));
+} else {
+self.selecting = true;
+self.sel_start = Some((c, r));
+self.sel_end = Some((c, r));
+}
+break;
+}
+}
+}
+if let Some(w) = &self.window {
+w.request_redraw();
+}
+}
+(MouseButton::Left, ElementState::Released) => {
+self.selecting = false;
+self.scrollbar_drag = false;
+if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, &mut self.root) {
+if a != b {
+if let Some(p) = root.find_mut(self.active_id) {
+let txt = p.state.lock().unwrap().extract_selection(a, b);
+set_xclip("primary", &txt);
+}
+}
+}
+}
+(MouseButton::Middle, ElementState::Pressed) => {
+if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "primary"]).output() {
+if let Some(root) = &mut self.root {
+if let Some(p) = root.find_mut(self.active_id) {
+p.state.lock().unwrap().scroll_offset = 0;
+let _ = p.writer.write_all(&o.stdout);
+let _ = p.writer.flush();
+}
+}
+}
+}
+_ => {}
+},
+WindowEvent::MouseWheel { delta, .. } => {
+let lines = match delta {
+MouseScrollDelta::LineDelta(_, y) => y as isize * 3,
+MouseScrollDelta::PixelDelta(p) => (p.y / 12.0) as isize,
+};
+if let Some(root) = &mut self.root {
+if let Some(p) = root.find_mut(self.active_id) {
+let mut st = p.state.lock().unwrap();
+if st.alt_grid.is_none() {
+let max_sb = st.scrollback.len() as isize;
+st.scroll_offset = (st.scroll_offset as isize + lines).clamp(0, max_sb) as usize;
+}
+}
+}
+if let Some(w) = &self.window {
+w.request_redraw();
+}
+}
+WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
+let ctrl = self.mods.state().control_key();
+let shift = self.mods.state().shift_key();
+if ctrl {
+if let Key::Character(ref s) = event.logical_key {
+match s.as_str() {
+"=" | "+" => { self.set_zoom(self.theme.font_size + 1.5); if let Some(w) = &self.window { w.request_redraw(); } return; }
+"-" | "_" => { self.set_zoom(self.theme.font_size - 1.5); if let Some(w) = &self.window { w.request_redraw(); } return; }
+"0" | ")" => { self.set_zoom(self.theme.base_font_size); if let Some(w) = &self.window { w.request_redraw(); } return; }
+_ => {}
+}
+}
+}
+if ctrl && shift {
+match &event.logical_key {
+Key::Character(s) => match s.to_lowercase().as_str() {
+"e" | "o" => {
+let vert = s.eq_ignore_ascii_case("e");
+let new_id = self.next_id;
+self.next_id += 1;
+if let Some(root) = &mut self.root {
+if root.split_pane(self.active_id, vert, new_id, &self.theme, &self.proxy) {
+self.active_id = new_id;
+self.sel_start = None;
+self.sel_end = None;
+}
+}
+self.relayout();
+if let Some(w) = &self.window { w.request_redraw(); }
+return;
+}
+"w" => {
+if let Some(root) = self.root.take() {
+let (next_root, _) = close_pane(root, self.active_id);
+match next_root {
+Some(nr) => {
+self.active_id = nr.first_id();
+self.root = Some(nr);
+self.relayout();
+if let Some(w) = &self.window { w.request_redraw(); }
+}
+None => event_loop.exit(),
+}
+}
+return;
+}
+"v" => {
+if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "clipboard"]).output() {
+if let Some(root) = &mut self.root {
+if let Some(p) = root.find_mut(self.active_id) {
+let _ = p.writer.write_all(&o.stdout);
+let _ = p.writer.flush();
+}
+}
+}
+return;
+}
+"c" => {
+if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, &mut self.root) {
+if a != b {
+if let Some(p) = root.find_mut(self.active_id) {
+let txt = p.state.lock().unwrap().extract_selection(a, b);
+set_xclip("clipboard", &txt);
+}
+}
+}
+return;
+}
+_ => {}
+},
+Key::Named(NamedKey::ArrowRight | NamedKey::ArrowDown) => {
+if let Some(root) = &self.root {
+let mut panes = Vec::new();
+root.collect_panes(&mut panes);
+if let Some(idx) = panes.iter().position(|p| p.id == self.active_id) {
+self.active_id = panes[(idx + 1) % panes.len()].id;
+if let Some(w) = &self.window { w.request_redraw(); }
+}
+}
+return;
+}
+Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowUp) => {
+if let Some(root) = &self.root {
+let mut panes = Vec::new();
+root.collect_panes(&mut panes);
+if let Some(idx) = panes.iter().position(|p| p.id == self.active_id) {
+self.active_id = panes[(idx + panes.len() - 1) % panes.len()].id;
+if let Some(w) = &self.window { w.request_redraw(); }
+}
+}
+return;
+}
+_ => {}
+}
+}
+let bytes: Option<Vec<u8>> = match event.logical_key {
+Key::Named(NamedKey::Enter) => Some(b"\r".to_vec()),
+Key::Named(NamedKey::Backspace) => Some(b"\x7f".to_vec()),
+Key::Named(NamedKey::Tab) => Some(b"\t".to_vec()),
+Key::Named(NamedKey::Space) => Some(b" ".to_vec()),
+Key::Named(NamedKey::Escape) => Some(b"\x1b".to_vec()),
+Key::Named(NamedKey::ArrowUp) => Some(b"\x1b[A".to_vec()),
+Key::Named(NamedKey::ArrowDown) => Some(b"\x1b[B".to_vec()),
+Key::Named(NamedKey::ArrowRight) => Some(b"\x1b[C".to_vec()),
+Key::Named(NamedKey::ArrowLeft) => Some(b"\x1b[D".to_vec()),
+Key::Named(NamedKey::Home) => Some(b"\x1b[H".to_vec()),
+Key::Named(NamedKey::End) => Some(b"\x1b[F".to_vec()),
+Key::Named(NamedKey::Insert) => Some(b"\x1b[2~".to_vec()),
+Key::Named(NamedKey::Delete) => Some(b"\x1b[3~".to_vec()),
+Key::Named(NamedKey::PageUp) => Some(b"\x1b[5~".to_vec()),
+Key::Named(NamedKey::PageDown) => Some(b"\x1b[6~".to_vec()),
+Key::Named(NamedKey::F1) => Some(b"\x1bOP".to_vec()),
+Key::Named(NamedKey::F2) => Some(b"\x1bOQ".to_vec()),
+Key::Named(NamedKey::F3) => Some(b"\x1bOR".to_vec()),
+Key::Named(NamedKey::F4) => Some(b"\x1bOS".to_vec()),
+Key::Named(NamedKey::F5) => Some(b"\x1b[15~".to_vec()),
+Key::Named(NamedKey::F6) => Some(b"\x1b[17~".to_vec()),
+Key::Named(NamedKey::F7) => Some(b"\x1b[18~".to_vec()),
+Key::Named(NamedKey::F8) => Some(b"\x1b[19~".to_vec()),
+Key::Named(NamedKey::F9) => Some(b"\x1b[20~".to_vec()),
+Key::Named(NamedKey::F10) => Some(b"\x1b[21~".to_vec()),
+Key::Named(NamedKey::F11) => Some(b"\x1b[23~".to_vec()),
+Key::Named(NamedKey::F12) => Some(b"\x1b[24~".to_vec()),
+Key::Character(ref s) if ctrl => {
+let b = s.as_bytes().first().copied().unwrap_or(0).to_ascii_lowercase();
+if (b'a'..=b'z').contains(&b) { Some(vec![b - b'a' + 1]) } else { None }
+}
+Key::Character(ref s) => Some(s.as_bytes().to_vec()),
+_ => None,
+};
+if let Some(b) = bytes {
+self.sel_start = None;
+self.sel_end = None;
+if let Some(root) = &mut self.root {
+if let Some(p) = root.find_mut(self.active_id) {
+p.state.lock().unwrap().scroll_offset = 0;
+let _ = p.writer.write_all(&b);
+let _ = p.writer.flush();
+}
+}
+}
+}
+WindowEvent::RedrawRequested => self.render(),
+_ => {}
+}
+}
+}
+fn main() {
+let opts = parse_cli();
+let theme = load_theme();
+let font = load_mono_font(theme.font_path.as_deref());
+let (metrics, _) = font.rasterize('M', theme.font_size);
+let cell_w = metrics.advance_width.ceil() as usize;
+let cell_h = (theme.font_size * 1.25).ceil() as usize;
+let event_loop = EventLoop::<(usize, bool)>::with_user_event().build().unwrap();
+let proxy = event_loop.create_proxy();
+let first_pane = Pane::spawn(0, &theme, &opts, proxy.clone());
+let mut app = App {
+root: Some(Node::Leaf(first_pane)),
+active_id: 0,
+next_id: 1,
+proxy,
+font,
+theme,
+cell_w,
+cell_h,
+mods: Modifiers::default(),
+cursor_px: (0, 0),
+selecting: false,
+scrollbar_drag: false,
+sel_start: None,
+sel_end: None,
+last_click: None,
+last_title: String::new(),
+menu: None,
+window: None,
+surface: None,
+};
+event_loop.run_app(&mut app).unwrap();
+}

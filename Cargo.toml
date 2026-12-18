@@ -1,0 +1,20 @@
+[package]
+name = "gritty"
+version = "0.1.0"
+edition = "2021"
+description = "Lightweight, zero-bloat Rust terminal emulator for X11/Openbox"
+license = "MIT"
+
+[dependencies]
+portable-pty = "0.8"
+vte = "0.13"
+fontdue = "0.9"
+softbuffer = "0.4"
+winit = "0.30"
+serde = { version = "1.0", features = ["derive"] }
+toml = "0.8"
+
+[profile.release]
+strip = true
+lto = true
+codegen-units = 1
