@@ -284,10 +284,15 @@ struct TermState {
     mouse_mode: u16,
     mouse_sgr: bool,
     prompt_rows: VecDeque<usize>,
+    kitty_kbd_stack: Vec<u16>,
     theme: Theme,
 }
 
 impl TermState {
+    fn kitty_kbd_flags(&self) -> u16 {
+        self.kitty_kbd_stack.last().copied().unwrap_or(0)
+    }
+
     fn blank(&self) -> Cell {
         Cell { ch: ' ', fg: self.theme.fg, bg: self.theme.bg }
     }
@@ -315,6 +320,7 @@ impl TermState {
             mouse_mode: 0,
             mouse_sgr: false,
             prompt_rows: VecDeque::new(),
+            kitty_kbd_stack: Vec::new(),
             title: None,
             theme,
         }
@@ -496,6 +502,32 @@ impl Perform for TermState {
         let first = p.first().copied().unwrap_or(0);
         let blank = self.blank();
 
+        if intermediates == [b'>'] && action == 'u' {
+            self.kitty_kbd_stack.push(first);
+            return;
+        }
+        if intermediates == [b'<'] && action == 'u' {
+            let count = (first.max(1) as usize).min(self.kitty_kbd_stack.len());
+            for _ in 0..count {
+                self.kitty_kbd_stack.pop();
+            }
+            return;
+        }
+        if intermediates == [b'='] && action == 'u' {
+            let mode = p.get(1).copied().unwrap_or(1);
+            let cur = self.kitty_kbd_stack.last().copied().unwrap_or(0);
+            let next = match mode {
+                2 => cur | first,
+                3 => cur & !first,
+                _ => first,
+            };
+            if let Some(top) = self.kitty_kbd_stack.last_mut() {
+                *top = next;
+            } else {
+                self.kitty_kbd_stack.push(next);
+            }
+            return;
+        }
         if intermediates == [b' '] && action == 'q' {
             self.cursor_style = match first {
                 0 => self.theme.cursor_style,
@@ -2013,7 +2045,33 @@ if shift && !ctrl {
         return;
     }
 }
-let bytes: Option<Vec<u8>> = match event.logical_key {
+let kbd_flags = self.root.as_ref().and_then(|r| {
+    let mut panes = Vec::new();
+    r.collect_panes(&mut panes);
+    panes.into_iter().find(|p| p.id == self.active_id).map(|p| p.state.lock().unwrap().kitty_kbd_flags())
+}).unwrap_or(0);
+let alt = self.mods.state().alt_key();
+let csi_mod = 1u8 + if shift { 1 } else { 0 } + if alt { 2 } else { 0 } + if ctrl { 4 } else { 0 };
+
+let bytes: Option<Vec<u8>> = if kbd_flags != 0 && csi_mod > 1 {
+    match &event.logical_key {
+        Key::Named(NamedKey::Enter) => Some(format!("\x1b[13;{csi_mod}u").into_bytes()),
+        Key::Named(NamedKey::Tab) => Some(format!("\x1b[9;{csi_mod}u").into_bytes()),
+        Key::Named(NamedKey::Backspace) => Some(format!("\x1b[127;{csi_mod}u").into_bytes()),
+        Key::Named(NamedKey::Escape) => Some(format!("\x1b[27;{csi_mod}u").into_bytes()),
+        Key::Character(s) => {
+            if let Some(ch) = s.chars().next() {
+                let code = ch.to_lowercase().next().unwrap_or(ch) as u32;
+                Some(format!("\x1b[{code};{csi_mod}u").into_bytes())
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+} else {
+    None
+}.or_else(|| match event.logical_key {
 Key::Named(NamedKey::Enter) => Some(b"\r".to_vec()),
 Key::Named(NamedKey::Backspace) if ctrl => Some(b"\x17".to_vec()),
 Key::Named(NamedKey::Backspace) => Some(b"\x7f".to_vec()),
@@ -2050,7 +2108,7 @@ if (b'a'..=b'z').contains(&b) { Some(vec![b - b'a' + 1]) } else { None }
 }
 Key::Character(ref s) => Some(s.as_bytes().to_vec()),
 _ => None,
-};
+});
 if let Some(b) = bytes {
 self.sel_start = None;
 self.sel_end = None;
