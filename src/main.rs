@@ -252,6 +252,7 @@ struct TermState {
     fg: u32,
     bg: u32,
     inverse: bool,
+    bracketed_paste: bool,
     title: Option<String>,
     theme: Theme,
 }
@@ -277,6 +278,7 @@ impl TermState {
             fg,
             bg,
             inverse: false,
+            bracketed_paste: false,
             title: None,
             theme,
         }
@@ -447,6 +449,14 @@ impl Perform for TermState {
         let blank = self.blank();
 
         if intermediates == [b'?'] {
+            if first == 2004 {
+                match action {
+                    'h' => self.bracketed_paste = true,
+                    'l' => self.bracketed_paste = false,
+                    _ => {}
+                }
+                return;
+            }
             if matches!(first, 1049 | 47 | 1047) {
                 match action {
                     'h' if self.alt_grid.is_none() => {
@@ -751,6 +761,25 @@ None => (na, true),
 }
 }
 }
+fn paste_to_pane(p: &mut Pane, data: &[u8]) {
+    if data.is_empty() {
+        return;
+    }
+    let bp = {
+        let mut st = p.state.lock().unwrap();
+        st.scroll_offset = 0;
+        st.bracketed_paste
+    };
+    if bp {
+        let _ = p.writer.write_all(b"\x1b[200~");
+    }
+    let _ = p.writer.write_all(data);
+    if bp {
+        let _ = p.writer.write_all(b"\x1b[201~");
+    }
+    let _ = p.writer.flush();
+}
+
 fn set_xclip(selection: &str, text: &str) {
     if text.is_empty() {
         return;
@@ -1267,8 +1296,7 @@ set_xclip("clipboard", &txt);
 if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "clipboard"]).output() {
 if let Some(root) = &mut self.root {
 if let Some(p) = root.find_mut(self.active_id) {
-let _ = p.writer.write_all(&o.stdout);
-let _ = p.writer.flush();
+paste_to_pane(p, &o.stdout);
 }
 }
 }
@@ -1379,9 +1407,7 @@ set_xclip("primary", &txt);
 if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "primary"]).output() {
 if let Some(root) = &mut self.root {
 if let Some(p) = root.find_mut(self.active_id) {
-p.state.lock().unwrap().scroll_offset = 0;
-let _ = p.writer.write_all(&o.stdout);
-let _ = p.writer.flush();
+paste_to_pane(p, &o.stdout);
 }
 }
 }
@@ -1462,8 +1488,7 @@ return;
 if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "clipboard"]).output() {
 if let Some(root) = &mut self.root {
 if let Some(p) = root.find_mut(self.active_id) {
-let _ = p.writer.write_all(&o.stdout);
-let _ = p.writer.flush();
+paste_to_pane(p, &o.stdout);
 }
 }
 }
