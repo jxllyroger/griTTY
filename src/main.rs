@@ -187,6 +187,8 @@ fn load_theme() -> Theme {
             "# griTTY Terminal Config (overrides ~/.Xresources)\n",
             "font_size = 16.0\n",
             "padding = 8\n",
+            "scrollback_lines = 10000\n",
+            "# cursor_style = \"block\" # block | bar | underline\n",
             "# background = \"#111318\"\n",
             "# foreground = \"#e5e7eb\"\n",
             "# cursor = \"#a1a1aa\"\n",
@@ -309,6 +311,8 @@ struct TermState {
     grid: Vec<Vec<Cell>>,
     alt_grid: Option<Vec<Vec<Cell>>>,
     saved_cursor: (usize, usize),
+    scroll_top: usize,
+    scroll_bottom: usize,
     scrollback: VecDeque<Vec<Cell>>,
     scroll_offset: usize,
     cx: usize,
@@ -348,6 +352,8 @@ impl TermState {
             grid: vec![vec![blank; cols]; rows],
             alt_grid: None,
             saved_cursor: (0, 0),
+            scroll_top: 0,
+            scroll_bottom: rows.saturating_sub(1),
             scrollback: VecDeque::new(),
             scroll_offset: 0,
             cx: 0,
@@ -481,27 +487,31 @@ ng[r][c] = self.grid[r][c];
 self.cols = cols;
 self.rows = rows;
 self.grid = ng;
+self.scroll_top = 0;
+self.scroll_bottom = rows - 1;
 self.cx = self.cx.min(cols - 1);
 self.cy = self.cy.min(rows - 1);
 }
 fn newline(&mut self) {
-if self.cy + 1 >= self.rows {
-let top = self.grid.remove(0);
-if self.alt_grid.is_none() && self.theme.scrollback_lines > 0 {
-    if self.scrollback.len() >= self.theme.scrollback_lines {
-        self.scrollback.pop_front();
-        while self.prompt_rows.front().copied() == Some(0) {
-            self.prompt_rows.pop_front();
+let bot = self.scroll_bottom.min(self.rows - 1);
+let top_idx = self.scroll_top.min(bot);
+if self.cy == bot {
+    let removed = self.grid.remove(top_idx);
+    if top_idx == 0 && self.alt_grid.is_none() && self.theme.scrollback_lines > 0 {
+        if self.scrollback.len() >= self.theme.scrollback_lines {
+            self.scrollback.pop_front();
+            while self.prompt_rows.front().copied() == Some(0) {
+                self.prompt_rows.pop_front();
+            }
+            for r in &mut self.prompt_rows {
+                *r = r.saturating_sub(1);
+            }
         }
-        for r in &mut self.prompt_rows {
-            *r = r.saturating_sub(1);
-        }
+        self.scrollback.push_back(removed);
     }
-    self.scrollback.push_back(top);
-}
-self.grid.push(vec![self.blank(); self.cols]);
-} else {
-self.cy += 1;
+    self.grid.insert(bot, vec![self.blank(); self.cols]);
+} else if self.cy + 1 < self.rows {
+    self.cy += 1;
 }
 }
 }
@@ -532,6 +542,19 @@ impl Perform for TermState {
             0x08 => self.cx = self.cx.saturating_sub(1),
             b'\t' => self.cx = ((self.cx / 8 + 1) * 8).min(self.cols - 1),
             _ => {}
+        }
+    }
+
+    fn esc_dispatch(&mut self, intermediates: &[u8], _: bool, byte: u8) {
+        if intermediates.is_empty() {
+            match byte {
+                b'7' => self.saved_cursor = (self.cx, self.cy),
+                b'8' => {
+                    self.cx = self.saved_cursor.0.min(self.cols - 1);
+                    self.cy = self.saved_cursor.1.min(self.rows - 1);
+                }
+                _ => {}
+            }
         }
     }
 
@@ -700,6 +723,26 @@ impl Perform for TermState {
             'd' => {
                 let r = first.max(1) as usize - 1;
                 self.cy = r.min(self.rows - 1);
+            }
+            'r' if intermediates.is_empty() => {
+                let top = p.first().copied().unwrap_or(1).max(1) as usize - 1;
+                let bot = p.get(1).copied().unwrap_or(self.rows as u16).max(1) as usize - 1;
+                if top < bot && bot < self.rows {
+                    self.scroll_top = top;
+                    self.scroll_bottom = bot;
+                } else {
+                    self.scroll_top = 0;
+                    self.scroll_bottom = self.rows - 1;
+                }
+                self.cx = 0;
+                self.cy = 0;
+            }
+            's' if intermediates.is_empty() => {
+                self.saved_cursor = (self.cx, self.cy);
+            }
+            'u' if intermediates.is_empty() => {
+                self.cx = self.saved_cursor.0.min(self.cols - 1);
+                self.cy = self.saved_cursor.1.min(self.rows - 1);
             }
             '@' => {
                 let n = (first.max(1) as usize).min(self.cols - self.cx);
@@ -1247,6 +1290,7 @@ fn rasterize_glyph(fonts: &[Font], ch: char, size: f32) -> (Metrics, Vec<u8>) {
 
     fn set_zoom(&mut self, new_size: f32) {
         self.theme.font_size = new_size.clamp(8.0, 48.0);
+        self.glyph_cache.clear();
         let (metrics, _) = self.fonts[0].rasterize('M', self.theme.font_size);
         self.cell_w = metrics.advance_width.ceil() as usize;
         self.cell_h = (self.theme.font_size * 1.25).ceil() as usize;
