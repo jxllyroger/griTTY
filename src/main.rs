@@ -283,6 +283,7 @@ struct TermState {
     bell_until: Option<Instant>,
     mouse_mode: u16,
     mouse_sgr: bool,
+    prompt_rows: VecDeque<usize>,
     theme: Theme,
 }
 
@@ -313,6 +314,7 @@ impl TermState {
             bell_until: None,
             mouse_mode: 0,
             mouse_sgr: false,
+            prompt_rows: VecDeque::new(),
             title: None,
             theme,
         }
@@ -438,6 +440,12 @@ let top = self.grid.remove(0);
 if self.alt_grid.is_none() && self.theme.scrollback_lines > 0 {
     if self.scrollback.len() >= self.theme.scrollback_lines {
         self.scrollback.pop_front();
+        while self.prompt_rows.front().copied() == Some(0) {
+            self.prompt_rows.pop_front();
+        }
+        for r in &mut self.prompt_rows {
+            *r = r.saturating_sub(1);
+        }
     }
     self.scrollback.push_back(top);
 }
@@ -474,6 +482,11 @@ impl Perform for TermState {
         if params.len() >= 2 && (params[0] == b"0" || params[0] == b"2") {
             if let Ok(t) = std::str::from_utf8(params[1]) {
                 self.title = Some(t.to_string());
+            }
+        } else if params.len() >= 2 && params[0] == b"133" && params[1].starts_with(b"A") {
+            let abs_r = self.visible_to_abs(self.cy);
+            if self.prompt_rows.back().copied() != Some(abs_r) {
+                self.prompt_rows.push_back(abs_r);
             }
         }
     }
@@ -1877,6 +1890,30 @@ return;
 }
 _ => {}
 },
+Key::Named(NamedKey::PageUp | NamedKey::PageDown) => {
+let up = matches!(event.logical_key, Key::Named(NamedKey::PageUp));
+if let Some(root) = &mut self.root {
+if let Some(p) = root.find_mut(self.active_id) {
+let mut st = p.state.lock().unwrap();
+if st.alt_grid.is_none() && !st.prompt_rows.is_empty() {
+let sb = st.scrollback.len();
+let curr_top = sb.saturating_sub(st.scroll_offset);
+let target = if up {
+st.prompt_rows.iter().rev().find(|&&r| r < curr_top).copied()
+} else {
+st.prompt_rows.iter().find(|&&r| r > curr_top).copied()
+};
+if let Some(t) = target {
+st.scroll_offset = sb.saturating_sub(t).min(sb);
+} else if !up {
+st.scroll_offset = 0;
+}
+if let Some(w) = &self.window { w.request_redraw(); }
+}
+}
+}
+return;
+}
 Key::Named(NamedKey::ArrowRight | NamedKey::ArrowDown) => {
 if let Some(root) = &self.root {
 let mut panes = Vec::new();
