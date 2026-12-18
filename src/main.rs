@@ -1159,7 +1159,18 @@ struct CtxMenu {
     hover: Option<usize>,
 }
 
-const MENU_ITEMS: [(&str, &str); 6] = [
+struct Tab {
+    root: Node,
+    active_id: usize,
+    title: String,
+    sel_start: Option<(usize, usize)>,
+    sel_end: Option<(usize, usize)>,
+}
+
+const TAB_BAR_H: usize = 28;
+const MENU_ITEMS: [(&str, &str); 8] = [
+    ("Toggle Tab Bar", "Right-Click"),
+    ("New Tab", "Ctrl+Shift+T"),
     ("Copy", "Ctrl+Shift+C"),
     ("Paste", "Ctrl+Shift+V"),
     ("Find...", "Ctrl+Shift+F"),
@@ -1179,8 +1190,12 @@ struct SearchState {
 struct App {
     opts: LaunchOpts,
     created_at: Instant,
-    root: Option<Node>,
-    active_id: usize,
+    tabs: Vec<Tab>,
+    active_tab: usize,
+    show_tabs: bool,
+    tab_hover: Option<usize>,
+    tab_close_hover: Option<usize>,
+    plus_hover: bool,
     next_id: usize,
     proxy: EventLoopProxy<(usize, bool)>,
     fonts: Vec<Font>,
@@ -1207,16 +1222,66 @@ struct App {
 }
 
 impl App {
+    fn with_active_pane<F: FnOnce(&mut Pane)>(&mut self, f: F) {
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            if let Some(p) = tab.root.find_mut(tab.active_id) {
+                f(p);
+            }
+        }
+    }
+
+    fn active_root(&self) -> Option<&Node> { self.tabs.get(self.active_tab).map(|t| &t.root) }
+    fn active_root_mut(&mut self) -> Option<&mut Node> { self.tabs.get_mut(self.active_tab).map(|t| &mut t.root) }
+    fn active_pane_id(&self) -> usize { self.tabs.get(self.active_tab).map(|t| t.active_id).unwrap_or(0) }
+    fn set_active_pane_id(&mut self, id: usize) { if let Some(t) = self.tabs.get_mut(self.active_tab) { t.active_id = id; } }
+
+    fn new_tab(&mut self) {
+        let Some(win) = &self.window else { return };
+        let sz = win.inner_size();
+        let top_y = if self.show_tabs { TAB_BAR_H } else { 0 };
+        let h = (sz.height as usize).saturating_sub(top_y);
+        let pad2 = self.theme.padding * 2;
+        let cols = ((sz.width as usize).saturating_sub(pad2) / self.cell_w).max(2);
+        let rows = (h.saturating_sub(pad2) / self.cell_h).max(2);
+        let id = self.next_id;
+        self.next_id += 1;
+        let pane = Pane::spawn(id, cols, rows, &self.theme, &LaunchOpts::default(), self.proxy.clone());
+        self.tabs.push(Tab { root: Node::Leaf(pane), active_id: id, title: "griTTY".into(), sel_start: None, sel_end: None });
+        self.active_tab = self.tabs.len() - 1;
+        self.sel_start = None;
+        self.sel_end = None;
+        self.relayout();
+    }
+
+    fn close_tab(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
+        if idx >= self.tabs.len() { return; }
+        self.tabs.remove(idx);
+        if self.tabs.is_empty() { event_loop.exit(); return; }
+        if self.active_tab >= self.tabs.len() { self.active_tab = self.tabs.len() - 1; }
+        self.sel_start = self.tabs[self.active_tab].sel_start;
+        self.sel_end = self.tabs[self.active_tab].sel_end;
+        self.relayout();
+    }
+
+    fn switch_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() || idx == self.active_tab { return; }
+        if let Some(cur) = self.tabs.get_mut(self.active_tab) { cur.sel_start = self.sel_start; cur.sel_end = self.sel_end; }
+        self.active_tab = idx;
+        self.sel_start = self.tabs[idx].sel_start;
+        self.sel_end = self.tabs[idx].sel_end;
+        self.search = None;
+        self.relayout();
+    }
+
     fn rebuild_search(&mut self) {
-        let Some(search) = &mut self.search else { return };
-        search.matches.clear();
-        search.current = 0;
-        let q = search.query.to_lowercase();
+        let aid = self.active_pane_id();
+        let Some(q) = self.search.as_ref().map(|s| s.query.to_lowercase()) else { return };
+        if let Some(s) = &mut self.search { s.matches.clear(); s.current = 0; }
         if q.is_empty() { return; }
-        let Some(root) = &self.root else { return };
+        let Some(_root) = self.active_root() else { return };
         let mut panes = Vec::new();
-        root.collect_panes(&mut panes);
-        let Some(p) = panes.into_iter().find(|p| p.id == self.active_id) else { return };
+        self.tabs[self.active_tab].root.collect_panes(&mut panes);
+        let Some(p) = panes.into_iter().find(|p| p.id == aid) else { return };
         let mut st = p.state.lock().unwrap();
         let total = if st.alt_grid.is_some() { st.rows } else { st.scrollback.len() + st.rows };
         let qc: Vec<char> = q.chars().collect();
@@ -1228,30 +1293,33 @@ impl App {
             let mut c = 0;
             while c + ql <= rc.len() {
                 if rc[c..c + ql] == qc[..] {
-                    search.matches.push((abs_r, c, c + ql - 1));
+                    if let Some(s) = &mut self.search { s.matches.push((abs_r, c, c + ql - 1)); }
                     c += ql;
                 } else {
                     c += 1;
                 }
             }
         }
-        if !search.matches.is_empty() {
-            search.current = search.matches.len() - 1;
-            let tgt = search.matches[search.current].0;
-            if st.alt_grid.is_none() {
-                let sb = st.scrollback.len();
-                let top = tgt.saturating_sub(st.rows / 2);
-                st.scroll_offset = sb.saturating_sub(top).min(sb);
+        if let Some(search) = &mut self.search {
+            if !search.matches.is_empty() {
+                search.current = search.matches.len() - 1;
+                let tgt = search.matches[search.current].0;
+                if st.alt_grid.is_none() {
+                    let sb = st.scrollback.len();
+                    let top = tgt.saturating_sub(st.rows / 2);
+                    st.scroll_offset = sb.saturating_sub(top).min(sb);
+                }
             }
         }
     }
 
     fn open_search(&mut self) {
-        let prefill = if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, &self.root) {
+        let aid = self.active_pane_id();
+        let prefill = if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, self.active_root()) {
             if a != b {
                 let mut panes = Vec::new();
                 root.collect_panes(&mut panes);
-                panes.into_iter().find(|p| p.id == self.active_id)
+                panes.into_iter().find(|p| p.id == aid)
                     .map(|p| p.state.lock().unwrap().extract_selection(a, b).lines().next().unwrap_or("").to_string())
                     .unwrap_or_default()
             } else { String::new() }
@@ -1266,10 +1334,11 @@ impl App {
         let len = search.matches.len() as isize;
         search.current = (search.current as isize + delta).rem_euclid(len) as usize;
         let tgt = search.matches[search.current].0;
-        let Some(root) = &self.root else { return };
+        let aid = self.active_pane_id();
+        let Some(_root) = self.active_root() else { return };
         let mut panes = Vec::new();
-        root.collect_panes(&mut panes);
-        if let Some(p) = panes.into_iter().find(|p| p.id == self.active_id) {
+        self.tabs[self.active_tab].root.collect_panes(&mut panes);
+        if let Some(p) = panes.into_iter().find(|p| p.id == aid) {
             let mut st = p.state.lock().unwrap();
             if st.alt_grid.is_none() {
                 let sb = st.scrollback.len();
@@ -1303,7 +1372,7 @@ fn rasterize_glyph(fonts: &[Font], ch: char, size: f32) -> (Metrics, Vec<u8>) {
         self.glyph_cache.clear();
         self.theme = new_theme.clone();
         self.set_zoom(self.theme.font_size);
-        if let Some(root) = &self.root {
+        if let Some(root) = self.active_root() {
             let mut panes = Vec::new();
             root.collect_panes(&mut panes);
             for p in panes {
@@ -1333,33 +1402,32 @@ fn rasterize_glyph(fonts: &[Font], ch: char, size: f32) -> (Metrics, Vec<u8>) {
     fn relayout(&mut self) {
         let Some(win) = &self.window else { return };
         let sz = win.inner_size();
-        if let Some(root) = &mut self.root {
-            let full = Rect { x: 0, y: 0, w: sz.width as usize, h: sz.height as usize };
-            root.layout(full, self.theme.padding, self.cell_w, self.cell_h);
+        let top_y = if self.show_tabs { TAB_BAR_H } else { 0 };
+        let h = (sz.height as usize).saturating_sub(top_y);
+        let (pad, cw, ch) = (self.theme.padding, self.cell_w, self.cell_h);
+        if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+            tab.root.layout(Rect { x: 0, y: top_y, w: sz.width as usize, h }, pad, cw, ch);
         }
     }
 
     fn render(&mut self) {
-        if self.root.is_none() {
+        if self.tabs.is_empty() {
             if let Some(win) = &self.window {
                 let sz = win.inner_size();
                 if sz.width > 0 && sz.height > 0 {
-                    if self.created_at.elapsed().as_millis() < 50 {
-                        win.request_redraw();
-                        return;
-                    }
+                    if self.created_at.elapsed().as_millis() < 50 { win.request_redraw(); return; }
                     let pad2 = self.theme.padding * 2;
                     let cols = ((sz.width as usize).saturating_sub(pad2) / self.cell_w).max(2);
                     let rows = ((sz.height as usize).saturating_sub(pad2) / self.cell_h).max(2);
                     let first = Pane::spawn(0, cols, rows, &self.theme, &self.opts, self.proxy.clone());
-                    self.root = Some(Node::Leaf(first));
+                    self.tabs.push(Tab { root: Node::Leaf(first), active_id: 0, title: "griTTY".into(), sel_start: None, sel_end: None });
                     self.relayout();
                 }
             }
         }
-        let (Some(win), Some(surf), Some(root)) = (&self.window, &mut self.surface, &self.root) else {
-            return;
-        };
+        if self.tabs.is_empty() { return; }
+        let cur_active_id = self.active_pane_id();
+        let (Some(win), Some(surf)) = (&self.window, &mut self.surface) else { return; };
         let size = win.inner_size();
         let (w, h) = (size.width as usize, size.height as usize);
         if w == 0 || h == 0 {
@@ -1373,13 +1441,14 @@ fn rasterize_glyph(fonts: &[Font], ch: char, size: f32) -> (Metrics, Vec<u8>) {
         buf.fill(0x27272a);
 
         let mut panes = Vec::new();
-        root.collect_panes(&mut panes);
+        self.tabs[self.active_tab].root.collect_panes(&mut panes);
         let multi = panes.len() > 1;
         let pad = self.theme.padding;
 
         let mut bell_active = false;
+        let mut new_tab_title = None;
         for p in panes {
-            let active = p.id == self.active_id;
+            let active = p.id == cur_active_id;
             let r = p.rect;
             let st = p.state.lock().unwrap();
             let ringing = st.bell_until.map(|t| Instant::now() < t).unwrap_or(false);
@@ -1401,6 +1470,7 @@ fn rasterize_glyph(fonts: &[Font], ch: char, size: f32) -> (Metrics, Vec<u8>) {
             }
             if active {
                 let desired = st.title.clone().unwrap_or_else(|| "griTTY".into());
+                new_tab_title = Some(desired.clone());
                 if desired != self.last_title {
                     win.set_title(&desired);
                     self.last_title = desired;
@@ -1542,6 +1612,74 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rast
                                 }
                             }
                         }
+                    }
+                }
+            }
+        }
+
+        if let Some(t) = new_tab_title { self.tabs[self.active_tab].title = t; }
+        if self.show_tabs {
+            for py in 0..TAB_BAR_H.min(h) {
+                for px in 0..w { buf[py * w + px] = if py + 1 == TAB_BAR_H { 0x3f3f46 } else { 0x18181b }; }
+            }
+            let n_tabs = self.tabs.len().max(1);
+            let avail_w = w.saturating_sub(36);
+            let tab_w = (avail_w / n_tabs).clamp(90, 210);
+            for (i, tab) in self.tabs.iter().enumerate() {
+                let tx0 = 4 + i * (tab_w + 2);
+                if tx0 + 20 >= avail_w { break; }
+                let tx1 = (tx0 + tab_w).min(avail_w);
+                let is_act = i == self.active_tab;
+                let fill = if is_act { self.theme.bg } else if self.tab_hover == Some(i) { 0x27272a } else { 0x1e2028 };
+                for py in 3..TAB_BAR_H.min(h) {
+                    for px in tx0..tx1 {
+                        let bdr = px == tx0 || px + 1 == tx1 || py == 3;
+                        buf[py * w + px] = if bdr { 0x3f3f46 } else if is_act && py <= 4 { 0x60a5fa } else { fill };
+                    }
+                }
+                let lbl: String = tab.title.chars().take(tx1.saturating_sub(tx0 + 28) / 8).collect();
+                let mut cx = tx0 + 8;
+                for ch in lbl.chars() {
+                    if ch != ' ' {
+                        let (met, bmp) = Self::rasterize_glyph(&self.fonts, ch, 12.5);
+                        let (gx, gy) = (cx as i32 + met.xmin, 20 - met.height as i32 - met.ymin);
+                        for by_i in 0..met.height {
+                            for bx_i in 0..met.width {
+                                let a = bmp[by_i * met.width + bx_i] as u32;
+                                if a > 0 && gx + bx_i as i32 >= 0 && gy + by_i as i32 >= 0 {
+                                    let idx = (gy as usize + by_i) * w + (gx as usize + bx_i);
+                                    if idx < buf.len() { buf[idx] = blend(buf[idx], if is_act { 0xffffff } else { 0xa1a1aa }, a); }
+                                }
+                            }
+                        }
+                    }
+                    cx += 8;
+                }
+                let close_col = if self.tab_close_hover == Some(i) { 0xf87171 } else { 0x9ca3af };
+                let (met, bmp) = Self::rasterize_glyph(&self.fonts, 'x', 12.0);
+                let (gx, gy) = (tx1.saturating_sub(18) as i32 + met.xmin, 19 - met.height as i32 - met.ymin);
+                for by_i in 0..met.height {
+                    for bx_i in 0..met.width {
+                        let a = bmp[by_i * met.width + bx_i] as u32;
+                        if a > 0 && gx + bx_i as i32 >= 0 && gy + by_i as i32 >= 0 {
+                            let idx = (gy as usize + by_i) * w + (gx as usize + bx_i);
+                            if idx < buf.len() { buf[idx] = blend(buf[idx], close_col, a); }
+                        }
+                    }
+                }
+            }
+            let plus_x = (4 + self.tabs.len() * (tab_w + 2)).min(w.saturating_sub(30));
+            if self.plus_hover {
+                for py in 4..(TAB_BAR_H - 3).min(h) { for px in plus_x..(plus_x + 24).min(w) { buf[py * w + px] = 0x3f3f46; } }
+            }
+            let (met, bmp) = Self::rasterize_glyph(&self.fonts, '+', 15.0);
+            let (gx, gy) = ((plus_x + 7) as i32 + met.xmin, 20 - met.height as i32 - met.ymin);
+            for by_i in 0..met.height {
+                for bx_i in 0..met.width {
+                    let a = bmp[by_i * met.width + bx_i] as u32;
+                    if a > 0 && gx + bx_i as i32 >= 0 && gy + by_i as i32 >= 0 {
+                        let idx = (gy as usize + by_i) * w + (gx as usize + bx_i);
+                        if idx < buf.len() { buf[idx] = blend(buf[idx], 0xe5e7eb, a); }
                     }
                 }
             }
@@ -1696,10 +1834,11 @@ if id == usize::MAX - 1 {
 if id == usize::MAX {
     if self.selecting {
         let (px, py) = self.cursor_px;
-        if let Some(root) = &mut self.root {
-            if let Some(p) = root.find_mut(self.active_id) {
-                let sy = self.cursor_y_signed;
-                let zone = (self.theme.padding + self.cell_h * 2) as isize;
+        let (aid, sy, pad, cw, ch) = (self.active_pane_id(), self.cursor_y_signed, self.theme.padding, self.cell_w, self.cell_h);
+        let mut new_end = None;
+        if let Some(root) = self.active_root_mut() {
+            if let Some(p) = root.find_mut(aid) {
+                let zone = (pad + ch * 2) as isize;
                 let top_zone = p.rect.y as isize + zone;
                 let bot_zone = (p.rect.y + p.rect.h) as isize - zone;
                 if sy < top_zone || sy >= bot_zone {
@@ -1707,42 +1846,38 @@ if id == usize::MAX {
                     if st.alt_grid.is_none() && !st.scrollback.is_empty() {
                         let prev = st.scroll_offset;
                         let dist = if sy < top_zone { (top_zone - sy) as usize } else { (sy - bot_zone) as usize };
-                        let step = (1 + dist / (self.cell_h * 3)).min(5);
+                        let step = (1 + dist / (ch * 3)).min(5);
                         if sy < top_zone {
                             st.scroll_offset = (st.scroll_offset + step).min(st.scrollback.len());
                         } else {
                             st.scroll_offset = st.scroll_offset.saturating_sub(step);
                         }
                         if st.scroll_offset != prev {
-                            let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
-                            let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
-                            self.sel_end = Some((c, st.visible_to_abs(r)));
-                            if let Some(w) = &self.window { w.request_redraw(); }
+                            let c = (px.saturating_sub(p.rect.x + pad) / cw).min(st.cols - 1);
+                            let r = (py.saturating_sub(p.rect.y + pad) / ch).min(st.rows - 1);
+                            new_end = Some((c, st.visible_to_abs(r)));
                         }
                     }
                 }
             }
         }
+        if let Some(ep) = new_end {
+            self.sel_end = Some(ep);
+            if let Some(w) = &self.window { w.request_redraw(); }
+        }
     }
     return;
 }
 if exited {
-if let Some(root) = self.root.take() {
-let (next_root, _) = close_pane(root, id);
-match next_root {
-Some(nr) => {
-if self.active_id == id {
-self.active_id = nr.first_id();
-}
-self.root = Some(nr);
-self.relayout();
-}
-None => {
-event_loop.exit();
-return;
-}
-}
-}
+    let ti = self.tabs.iter().position(|t| { let mut ps = Vec::new(); t.root.collect_panes(&mut ps); ps.iter().any(|p| p.id == id) });
+    if let Some(ti) = ti {
+        let old_root = std::mem::replace(&mut self.tabs[ti].root, Node::Empty);
+        let (next_root, _) = close_pane(old_root, id);
+        match next_root {
+            Some(nr) => { if self.tabs[ti].active_id == id { self.tabs[ti].active_id = nr.first_id(); } self.tabs[ti].root = nr; self.relayout(); }
+            None => { self.close_tab(ti, event_loop); if self.tabs.is_empty() { return; } }
+        }
+    }
 }
 if let Some(w) = &self.window {
 w.request_redraw();
@@ -1752,15 +1887,13 @@ fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: Win
 match event {
 WindowEvent::CloseRequested => event_loop.exit(),
 WindowEvent::Focused(focused) => {
-    if let Some(root) = &mut self.root {
-        if let Some(p) = root.find_mut(self.active_id) {
-            if p.state.lock().unwrap().focus_events {
-                let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
-                let _ = p.writer.write_all(seq);
-                let _ = p.writer.flush();
-            }
+    self.with_active_pane(|p| {
+        if p.state.lock().unwrap().focus_events {
+            let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+            let _ = p.writer.write_all(seq);
+            let _ = p.writer.flush();
         }
-    }
+    });
 }
 WindowEvent::ModifiersChanged(m) => self.mods = m,
 WindowEvent::Resized(sz) => {
@@ -1774,9 +1907,31 @@ w.request_redraw();
 WindowEvent::CursorMoved { position, .. } => {
 let (px, py) = (position.x.max(0.0) as usize, position.y.max(0.0) as usize);
 self.cursor_px = (px, py);
+if self.show_tabs {
+    let old = (self.tab_hover, self.tab_close_hover, self.plus_hover);
+    (self.tab_hover, self.tab_close_hover, self.plus_hover) = (None, None, false);
+    if py < TAB_BAR_H {
+        if let Some(win) = &self.window {
+            let w = win.inner_size().width as usize;
+            let avail_w = w.saturating_sub(36);
+            let tab_w = (avail_w / self.tabs.len().max(1)).clamp(90, 210);
+            for i in 0..self.tabs.len() {
+                let (tx0, tx1) = (4 + i * (tab_w + 2), (4 + i * (tab_w + 2) + tab_w).min(avail_w));
+                if px >= tx0 && px < tx1 {
+                    self.tab_hover = Some(i);
+                    if px >= tx1.saturating_sub(22) { self.tab_close_hover = Some(i); }
+                    break;
+                }
+            }
+            let plus_x = (4 + self.tabs.len() * (tab_w + 2)).min(w.saturating_sub(30));
+            if px >= plus_x && px < plus_x + 26 { self.plus_hover = true; }
+        }
+    }
+    if old != (self.tab_hover, self.tab_close_hover, self.plus_hover) { if let Some(w) = &self.window { w.request_redraw(); } }
+}
 self.cursor_y_signed = position.y as isize;
 let mut new_hover = None;
-if let Some(root) = &self.root {
+if let Some(root) = self.active_root() {
     let mut panes = Vec::new();
     root.collect_panes(&mut panes);
     for p in panes {
@@ -1800,8 +1955,7 @@ if new_hover != self.hovered_url {
     }
 }
 if self.scrollbar_drag {
-if let Some(root) = &mut self.root {
-if let Some(p) = root.find_mut(self.active_id) {
+self.with_active_pane(|p| {
 let mut st = p.state.lock().unwrap();
 let sb_len = st.scrollback.len();
 if sb_len > 0 && p.rect.h > 12 {
@@ -1811,8 +1965,7 @@ let rel_y = py.saturating_sub(track_y).min(track_h);
 let frac = 1.0 - (rel_y as f32 / track_h as f32);
 st.scroll_offset = ((frac * sb_len as f32).round() as usize).min(sb_len);
 }
-}
-}
+});
 if let Some(w) = &self.window { w.request_redraw(); }
 return;
 }
@@ -1831,14 +1984,15 @@ if old != m.hover { win.request_redraw(); }
 return;
 }
 if self.selecting {
-if let Some(root) = &mut self.root {
-if let Some(p) = root.find_mut(self.active_id) {
+let (pad, cw, ch) = (self.theme.padding, self.cell_w, self.cell_h);
+let mut new_end = None;
+self.with_active_pane(|p| {
 let st = p.state.lock().unwrap();
-let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
-let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
-self.sel_end = Some((c, st.visible_to_abs(r)));
-}
-}
+let c = (px.saturating_sub(p.rect.x + pad) / cw).min(st.cols - 1);
+let r = (py.saturating_sub(p.rect.y + pad) / ch).min(st.rows - 1);
+new_end = Some((c, st.visible_to_abs(r)));
+});
+if let Some(ep) = new_end { self.sel_end = Some(ep); }
 if let Some(w) = &self.window {
 w.request_redraw();
 }
@@ -1851,51 +2005,65 @@ self.menu = Some(CtxMenu { x: px, y: py, hover: None });
 if let Some(w) = &self.window { w.request_redraw(); }
 }
 (MouseButton::Left, ElementState::Pressed) => {
+if self.show_tabs && self.cursor_px.1 < TAB_BAR_H && self.menu.is_none() {
+    if let Some(ci) = self.tab_close_hover { self.close_tab(ci, event_loop); }
+    else if let Some(ti) = self.tab_hover { self.switch_tab(ti); }
+    else if self.plus_hover { self.new_tab(); }
+    if let Some(w) = &self.window { w.request_redraw(); }
+    return;
+}
 if let Some(m) = self.menu.take() {
 if let Some(idx) = m.hover {
 match idx {
-0 => {
-if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, &mut self.root) {
+0 => { self.show_tabs = !self.show_tabs; self.relayout(); }
+1 => { self.new_tab(); }
+2 => {
+if let (Some(a), Some(b)) = (self.sel_start, self.sel_end) {
 if a != b {
-if let Some(p) = root.find_mut(self.active_id) {
+self.with_active_pane(|p| {
 let txt = p.state.lock().unwrap().extract_selection(a, b);
 set_xclip("clipboard", &txt);
+});
 }
 }
 }
-}
-1 => {
+3 => {
 if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "clipboard"]).output() {
-if let Some(root) = &mut self.root {
-if let Some(p) = root.find_mut(self.active_id) {
+let aid = self.active_pane_id();
+if let Some(root) = self.active_root_mut() {
+if let Some(p) = root.find_mut(aid) {
 paste_to_pane(p, &o.stdout);
 }
 }
 }
 }
-2 => {
+4 => {
 self.open_search();
 }
-3 | 4 => {
-let vert = idx == 3;
+5 | 6 => {
+let vert = idx == 5;
 let new_id = self.next_id;
 self.next_id += 1;
-if let Some(root) = &mut self.root {
-if root.split_pane(self.active_id, vert, new_id, &self.theme, &self.proxy) {
-self.active_id = new_id;
+let aid = self.active_pane_id();
+let mut split_ok = false;
+if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+split_ok = tab.root.split_pane(aid, vert, new_id, &self.theme, &self.proxy);
+}
+if split_ok {
+self.set_active_pane_id(new_id);
 self.sel_start = None;
 self.sel_end = None;
 }
-}
 self.relayout();
 }
-5 => {
-if let Some(root) = self.root.take() {
-let (next_root, _) = close_pane(root, self.active_id);
-match next_root {
-Some(nr) => { self.active_id = nr.first_id(); self.root = Some(nr); self.relayout(); }
-None => event_loop.exit(),
-}
+7 => {
+if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+    let old_root = std::mem::replace(&mut tab.root, Node::Empty);
+    let (next_root, _) = close_pane(old_root, tab.active_id);
+    match next_root {
+        Some(nr) => { tab.active_id = nr.first_id(); tab.root = nr; self.relayout(); }
+        None => { self.close_tab(self.active_tab, event_loop); }
+    }
 }
 }
 _ => {}
@@ -1912,34 +2080,49 @@ if self.mods.state().control_key() {
 }
 if !self.mods.state().shift_key() {
     let (px, py) = self.cursor_px;
-    if let Some(root) = &mut self.root {
+    let (pad, cw, ch) = (self.theme.padding, self.cell_w, self.cell_h);
+    let mut sgr_redraw = false;
+    if let Some(tab) = self.tabs.get_mut(self.active_tab) {
         let mut panes = Vec::new();
-        root.collect_panes(&mut panes);
+        tab.root.collect_panes(&mut panes);
         if let Some(hit_id) = panes.iter().find(|p| px >= p.rect.x && px < p.rect.x + p.rect.w && py >= p.rect.y && py < p.rect.y + p.rect.h).map(|p| p.id) {
-            self.active_id = hit_id;
-            if let Some(p) = root.find_mut(hit_id) {
+            tab.active_id = hit_id;
+            if let Some(p) = tab.root.find_mut(hit_id) {
                 let (mm, c, r) = {
                     let st = p.state.lock().unwrap();
-                    let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
-                    let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
+                    let c = (px.saturating_sub(p.rect.x + pad) / cw).min(st.cols - 1);
+                    let r = (py.saturating_sub(p.rect.y + pad) / ch).min(st.rows - 1);
                     (st.mouse_mode, c, r)
                 };
                 if mm != 0 {
                     send_sgr_mouse(p, 0, c, r, true);
-                    if let Some(w) = &self.window { w.request_redraw(); }
-                    return;
+                    sgr_redraw = true;
                 }
+            }
+        }
+    }
+    if sgr_redraw {
+        if let Some(w) = &self.window { w.request_redraw(); }
+        return;
+    }
+let (px, py) = self.cursor_px;
+if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+let mut panes = Vec::new();
+tab.root.collect_panes(&mut panes);
+for p in panes {
+if px >= p.rect.x && px < p.rect.x + p.rect.w && py >= p.rect.y && py < p.rect.y + p.rect.h {
+tab.active_id = p.id;
             }
         }
     }
 }
 let (px, py) = self.cursor_px;
-if let Some(root) = &self.root {
+if let Some(tab) = self.tabs.get_mut(self.active_tab) {
 let mut panes = Vec::new();
-root.collect_panes(&mut panes);
+tab.root.collect_panes(&mut panes);
 for p in panes {
 if px >= p.rect.x && px < p.rect.x + p.rect.w && py >= p.rect.y && py < p.rect.y + p.rect.h {
-self.active_id = p.id;
+tab.active_id = p.id;
 let mut st = p.state.lock().unwrap();
 if st.alt_grid.is_none() && !st.scrollback.is_empty() && px + 10 >= p.rect.x + p.rect.w {
 self.scrollbar_drag = true;
@@ -1991,40 +2174,43 @@ w.request_redraw();
 (MouseButton::Left, ElementState::Released) => {
 if !self.selecting && !self.mods.state().shift_key() {
     let (px, py) = self.cursor_px;
-    if let Some(root) = &mut self.root {
-        if let Some(p) = root.find_mut(self.active_id) {
+    let (pad, cw, ch) = (self.theme.padding, self.cell_w, self.cell_h);
+    let mut sgr_sent = false;
+    self.with_active_pane(|p| {
             let (mm, c, r) = {
                 let st = p.state.lock().unwrap();
-                let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
-                let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
+                let c = (px.saturating_sub(p.rect.x + pad) / cw).min(st.cols - 1);
+                let r = (py.saturating_sub(p.rect.y + pad) / ch).min(st.rows - 1);
                 (st.mouse_mode, c, r)
             };
             if mm != 0 {
                 send_sgr_mouse(p, 0, c, r, false);
-                return;
+                sgr_sent = true;
             }
-        }
-    }
+        });
+    if sgr_sent { return; }
 }
 self.selecting = false;
 self.is_selecting.store(false, Ordering::Relaxed);
 self.scrollbar_drag = false;
-if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, &mut self.root) {
+if let (Some(a), Some(b)) = (self.sel_start, self.sel_end) {
 if a != b {
-if let Some(p) = root.find_mut(self.active_id) {
+self.with_active_pane(|p| {
 let txt = p.state.lock().unwrap().extract_selection(a, b);
 set_xclip("primary", &txt);
-}
+});
 }
 }
 }
 (MouseButton::Middle, ElementState::Pressed) => {
+if self.show_tabs && self.cursor_px.1 < TAB_BAR_H {
+    if let Some(ti) = self.tab_hover { self.close_tab(ti, event_loop); if let Some(w) = &self.window { w.request_redraw(); } }
+    return;
+}
 if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "primary"]).output() {
-if let Some(root) = &mut self.root {
-if let Some(p) = root.find_mut(self.active_id) {
+self.with_active_pane(|p| {
 paste_to_pane(p, &o.stdout);
-}
-}
+});
 }
 }
 _ => {}
@@ -2034,18 +2220,18 @@ let lines = match delta {
 MouseScrollDelta::LineDelta(_, y) => y as isize * 3,
 MouseScrollDelta::PixelDelta(p) => (p.y / 12.0) as isize,
 };
-if let Some(root) = &mut self.root {
-if let Some(p) = root.find_mut(self.active_id) {
+let (selecting, (px, py), pad, cw, ch) = (self.selecting, self.cursor_px, self.theme.padding, self.cell_w, self.cell_h);
+let mut new_end = None;
+self.with_active_pane(|p| {
 let is_alt = {
 let mut st = p.state.lock().unwrap();
 if st.alt_grid.is_none() {
 let max_sb = st.scrollback.len() as isize;
 st.scroll_offset = (st.scroll_offset as isize + lines).clamp(0, max_sb) as usize;
-if self.selecting {
-    let (px, py) = self.cursor_px;
-    let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
-    let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
-    self.sel_end = Some((c, st.visible_to_abs(r)));
+if selecting {
+    let c = (px.saturating_sub(p.rect.x + pad) / cw).min(st.cols - 1);
+    let r = (py.saturating_sub(p.rect.y + pad) / ch).min(st.rows - 1);
+    new_end = Some((c, st.visible_to_abs(r)));
 }
 false
 } else {
@@ -2054,9 +2240,8 @@ true
 };
 let (mm, mc, mr) = {
 let st = p.state.lock().unwrap();
-let (px, py) = self.cursor_px;
-let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
-let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
+let c = (px.saturating_sub(p.rect.x + pad) / cw).min(st.cols - 1);
+let r = (py.saturating_sub(p.rect.y + pad) / ch).min(st.rows - 1);
 (st.mouse_mode, c, r)
 };
 if mm != 0 && lines != 0 {
@@ -2071,8 +2256,8 @@ let _ = p.writer.write_all(seq);
 }
 let _ = p.writer.flush();
 }
-}
-}
+});
+if let Some(ep) = new_end { self.sel_end = Some(ep); }
 if let Some(w) = &self.window {
 w.request_redraw();
 }
@@ -2090,6 +2275,15 @@ _ => {}
 }
 }
 }
+if ctrl && matches!(event.logical_key, Key::Named(NamedKey::Tab)) {
+    if !self.tabs.is_empty() {
+        let len = self.tabs.len();
+        let next = if shift { (self.active_tab + len - 1) % len } else { (self.active_tab + 1) % len };
+        self.switch_tab(next);
+        if let Some(w) = &self.window { w.request_redraw(); }
+    }
+    return;
+}
 if ctrl && shift {
 match &event.logical_key {
 Key::Character(s) => match s.to_lowercase().as_str() {
@@ -2097,39 +2291,37 @@ Key::Character(s) => match s.to_lowercase().as_str() {
 let vert = s.eq_ignore_ascii_case("e");
 let new_id = self.next_id;
 self.next_id += 1;
-if let Some(root) = &mut self.root {
-if root.split_pane(self.active_id, vert, new_id, &self.theme, &self.proxy) {
-self.active_id = new_id;
+let aid = self.active_pane_id();
+let mut split_ok = false;
+if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+split_ok = tab.root.split_pane(aid, vert, new_id, &self.theme, &self.proxy);
+}
+if split_ok {
+self.set_active_pane_id(new_id);
 self.sel_start = None;
 self.sel_end = None;
-}
 }
 self.relayout();
 if let Some(w) = &self.window { w.request_redraw(); }
 return;
 }
+"t" => { if !self.show_tabs { self.show_tabs = true; } self.new_tab(); if let Some(w) = &self.window { w.request_redraw(); } return; }
 "w" => {
-if let Some(root) = self.root.take() {
-let (next_root, _) = close_pane(root, self.active_id);
-match next_root {
-Some(nr) => {
-self.active_id = nr.first_id();
-self.root = Some(nr);
-self.relayout();
-if let Some(w) = &self.window { w.request_redraw(); }
-}
-None => event_loop.exit(),
-}
+if let Some(tab) = self.tabs.get_mut(self.active_tab) {
+    let old_root = std::mem::replace(&mut tab.root, Node::Empty);
+    let (next_root, _) = close_pane(old_root, tab.active_id);
+    match next_root {
+        Some(nr) => { tab.active_id = nr.first_id(); tab.root = nr; self.relayout(); if let Some(w) = &self.window { w.request_redraw(); } }
+        None => { self.close_tab(self.active_tab, event_loop); if let Some(w) = &self.window { w.request_redraw(); } }
+    }
 }
 return;
 }
 "v" => {
 if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "clipboard"]).output() {
-if let Some(root) = &mut self.root {
-if let Some(p) = root.find_mut(self.active_id) {
+self.with_active_pane(|p| {
 paste_to_pane(p, &o.stdout);
-}
-}
+});
 }
 return;
 }
@@ -2144,12 +2336,12 @@ if let Some(w) = &self.window { w.request_redraw(); }
 return;
 }
 "c" => {
-if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, &mut self.root) {
+if let (Some(a), Some(b)) = (self.sel_start, self.sel_end) {
 if a != b {
-if let Some(p) = root.find_mut(self.active_id) {
+self.with_active_pane(|p| {
 let txt = p.state.lock().unwrap().extract_selection(a, b);
 set_xclip("clipboard", &txt);
-}
+});
 }
 }
 return;
@@ -2158,8 +2350,8 @@ _ => {}
 },
 Key::Named(NamedKey::PageUp | NamedKey::PageDown) => {
 let up = matches!(event.logical_key, Key::Named(NamedKey::PageUp));
-if let Some(root) = &mut self.root {
-if let Some(p) = root.find_mut(self.active_id) {
+let mut jumped = false;
+self.with_active_pane(|p| {
 let mut st = p.state.lock().unwrap();
 if st.alt_grid.is_none() && !st.prompt_rows.is_empty() {
 let sb = st.scrollback.len();
@@ -2174,29 +2366,29 @@ st.scroll_offset = sb.saturating_sub(t).min(sb);
 } else if !up {
 st.scroll_offset = 0;
 }
-if let Some(w) = &self.window { w.request_redraw(); }
+jumped = true;
 }
-}
-}
+});
+if jumped { if let Some(w) = &self.window { w.request_redraw(); } }
 return;
 }
 Key::Named(NamedKey::ArrowRight | NamedKey::ArrowDown) => {
-if let Some(root) = &self.root {
+if let Some(root) = self.active_root() {
 let mut panes = Vec::new();
 root.collect_panes(&mut panes);
-if let Some(idx) = panes.iter().position(|p| p.id == self.active_id) {
-self.active_id = panes[(idx + 1) % panes.len()].id;
+if let Some(idx) = panes.iter().position(|p| p.id == self.active_pane_id()) {
+self.set_active_pane_id(panes[(idx + 1) % panes.len()].id);
 if let Some(w) = &self.window { w.request_redraw(); }
 }
 }
 return;
 }
 Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowUp) => {
-if let Some(root) = &self.root {
+if let Some(root) = self.active_root() {
 let mut panes = Vec::new();
 root.collect_panes(&mut panes);
-if let Some(idx) = panes.iter().position(|p| p.id == self.active_id) {
-self.active_id = panes[(idx + panes.len() - 1) % panes.len()].id;
+if let Some(idx) = panes.iter().position(|p| p.id == self.active_pane_id()) {
+self.set_active_pane_id(panes[(idx + panes.len() - 1) % panes.len()].id);
 if let Some(w) = &self.window { w.request_redraw(); }
 }
 }
@@ -2229,23 +2421,21 @@ if self.search.is_some() {
     return;
 }
 if ctrl && !shift && event.logical_key == Key::Named(NamedKey::Insert) {
-    if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, &mut self.root) {
+    if let (Some(a), Some(b)) = (self.sel_start, self.sel_end) {
         if a != b {
-            if let Some(p) = root.find_mut(self.active_id) {
+            self.with_active_pane(|p| {
                 let txt = p.state.lock().unwrap().extract_selection(a, b);
                 set_xclip("clipboard", &txt);
-            }
+            });
         }
     }
     return;
 }
 if shift && !ctrl && event.logical_key == Key::Named(NamedKey::Insert) {
     if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "clipboard"]).output() {
-        if let Some(root) = &mut self.root {
-            if let Some(p) = root.find_mut(self.active_id) {
-                paste_to_pane(p, &o.stdout);
-            }
-        }
+        self.with_active_pane(|p| {
+            paste_to_pane(p, &o.stdout);
+        });
     }
     return;
 }
@@ -2258,31 +2448,29 @@ if shift && !ctrl {
         _ => None,
     };
     if let Some(act) = sb_action {
-        if let Some(root) = &mut self.root {
-            if let Some(p) = root.find_mut(self.active_id) {
-                let mut st = p.state.lock().unwrap();
-                if st.alt_grid.is_none() {
-                    let half = (st.rows / 2).max(1);
-                    let max_sb = st.scrollback.len();
-                    st.scroll_offset = match act {
-                        0 => (st.scroll_offset + half).min(max_sb),
-                        1 => st.scroll_offset.saturating_sub(half),
-                        2 => max_sb,
-                        _ => 0,
-                    };
-                }
+        self.with_active_pane(|p| {
+            let mut st = p.state.lock().unwrap();
+            if st.alt_grid.is_none() {
+                let half = (st.rows / 2).max(1);
+                let max_sb = st.scrollback.len();
+                st.scroll_offset = match act {
+                    0 => (st.scroll_offset + half).min(max_sb),
+                    1 => st.scroll_offset.saturating_sub(half),
+                    2 => max_sb,
+                    _ => 0,
+                };
             }
-        }
+        });
         if let Some(w) = &self.window {
             w.request_redraw();
         }
         return;
     }
 }
-let kbd_flags = self.root.as_ref().and_then(|r| {
+let kbd_flags = self.active_root().and_then(|r| {
     let mut panes = Vec::new();
     r.collect_panes(&mut panes);
-    panes.into_iter().find(|p| p.id == self.active_id).map(|p| p.state.lock().unwrap().kitty_kbd_flags())
+    panes.into_iter().find(|p| p.id == self.active_pane_id()).map(|p| p.state.lock().unwrap().kitty_kbd_flags())
 }).unwrap_or(0);
 let alt = self.mods.state().alt_key();
 let csi_mod = 1u8 + if shift { 1 } else { 0 } + if alt { 2 } else { 0 } + if ctrl { 4 } else { 0 };
@@ -2357,13 +2545,11 @@ _ => None,
 if let Some(b) = bytes {
 self.sel_start = None;
 self.sel_end = None;
-if let Some(root) = &mut self.root {
-if let Some(p) = root.find_mut(self.active_id) {
+self.with_active_pane(|p| {
 p.state.lock().unwrap().scroll_offset = 0;
 let _ = p.writer.write_all(&b);
 let _ = p.writer.flush();
-}
-}
+});
 }
 }
 WindowEvent::RedrawRequested => self.render(),
@@ -2392,9 +2578,13 @@ thread::spawn(move || loop {
 let mut app = App {
 opts,
         created_at: Instant::now(),
-        root: None,
-active_id: 0,
-next_id: 1,
+        tabs: Vec::new(),
+        active_tab: 0,
+        show_tabs: false,
+        tab_hover: None,
+        tab_close_hover: None,
+        plus_hover: false,
+        next_id: 1,
 proxy,
 fonts,
         glyph_cache: HashMap::new(),
@@ -2420,3 +2610,4 @@ surface: None,
 };
 event_loop.run_app(&mut app).unwrap();
 }
+
