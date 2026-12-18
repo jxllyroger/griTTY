@@ -1532,15 +1532,48 @@ return;
 _ => {}
 }
 }
+if shift && !ctrl {
+    let sb_action = match event.logical_key {
+        Key::Named(NamedKey::PageUp) => Some(0i8),
+        Key::Named(NamedKey::PageDown) => Some(1i8),
+        Key::Named(NamedKey::Home) => Some(2i8),
+        Key::Named(NamedKey::End) => Some(3i8),
+        _ => None,
+    };
+    if let Some(act) = sb_action {
+        if let Some(root) = &mut self.root {
+            if let Some(p) = root.find_mut(self.active_id) {
+                let mut st = p.state.lock().unwrap();
+                if st.alt_grid.is_none() {
+                    let half = (st.rows / 2).max(1);
+                    let max_sb = st.scrollback.len();
+                    st.scroll_offset = match act {
+                        0 => (st.scroll_offset + half).min(max_sb),
+                        1 => st.scroll_offset.saturating_sub(half),
+                        2 => max_sb,
+                        _ => 0,
+                    };
+                }
+            }
+        }
+        if let Some(w) = &self.window {
+            w.request_redraw();
+        }
+        return;
+    }
+}
 let bytes: Option<Vec<u8>> = match event.logical_key {
 Key::Named(NamedKey::Enter) => Some(b"\r".to_vec()),
+Key::Named(NamedKey::Backspace) if ctrl => Some(b"\x17".to_vec()),
 Key::Named(NamedKey::Backspace) => Some(b"\x7f".to_vec()),
 Key::Named(NamedKey::Tab) => Some(b"\t".to_vec()),
 Key::Named(NamedKey::Space) => Some(b" ".to_vec()),
 Key::Named(NamedKey::Escape) => Some(b"\x1b".to_vec()),
 Key::Named(NamedKey::ArrowUp) => Some(b"\x1b[A".to_vec()),
 Key::Named(NamedKey::ArrowDown) => Some(b"\x1b[B".to_vec()),
+Key::Named(NamedKey::ArrowRight) if ctrl => Some(b"\x1b[1;5C".to_vec()),
 Key::Named(NamedKey::ArrowRight) => Some(b"\x1b[C".to_vec()),
+Key::Named(NamedKey::ArrowLeft) if ctrl => Some(b"\x1b[1;5D".to_vec()),
 Key::Named(NamedKey::ArrowLeft) => Some(b"\x1b[D".to_vec()),
 Key::Named(NamedKey::Home) => Some(b"\x1b[H".to_vec()),
 Key::Named(NamedKey::End) => Some(b"\x1b[F".to_vec()),
