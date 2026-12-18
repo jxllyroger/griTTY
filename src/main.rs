@@ -261,6 +261,7 @@ struct Cell {
     ch: char,
     fg: u32,
     bg: u32,
+    attrs: u8,
 }
 
 struct TermState {
@@ -276,6 +277,8 @@ struct TermState {
     fg: u32,
     bg: u32,
     inverse: bool,
+    attrs: u8,
+    focus_events: bool,
     bracketed_paste: bool,
     cursor_visible: bool,
     cursor_style: CursorStyle,
@@ -294,11 +297,11 @@ impl TermState {
     }
 
     fn blank(&self) -> Cell {
-        Cell { ch: ' ', fg: self.theme.fg, bg: self.theme.bg }
+        Cell { ch: ' ', fg: self.theme.fg, bg: self.theme.bg, attrs: 0 }
     }
 
     fn new(cols: usize, rows: usize, theme: Theme) -> Self {
-        let blank = Cell { ch: ' ', fg: theme.fg, bg: theme.bg };
+        let blank = Cell { ch: ' ', fg: theme.fg, bg: theme.bg, attrs: 0 };
         let (fg, bg, cursor_style) = (theme.fg, theme.bg, theme.cursor_style);
         Self {
             cols,
@@ -313,6 +316,8 @@ impl TermState {
             fg,
             bg,
             inverse: false,
+            attrs: 0,
+            focus_events: false,
             bracketed_paste: false,
             cursor_visible: true,
             cursor_style,
@@ -469,7 +474,7 @@ impl Perform for TermState {
             self.newline();
         }
         let (fg, bg) = if self.inverse { (self.bg, self.fg) } else { (self.fg, self.bg) };
-        self.grid[self.cy][self.cx] = Cell { ch: c, fg, bg };
+        self.grid[self.cy][self.cx] = Cell { ch: c, fg, bg, attrs: self.attrs };
         self.cx += 1;
     }
 
@@ -560,6 +565,14 @@ impl Perform for TermState {
                 match action {
                     'h' => self.mouse_sgr = true,
                     'l' => self.mouse_sgr = false,
+                    _ => {}
+                }
+                return;
+            }
+            if first == 1004 {
+                match action {
+                    'h' => self.focus_events = true,
+                    'l' => self.focus_events = false,
                     _ => {}
                 }
                 return;
@@ -699,6 +712,7 @@ impl Perform for TermState {
                     self.fg = self.theme.fg;
                     self.bg = self.theme.bg;
                     self.inverse = false;
+                    self.attrs = 0;
                     return;
                 }
                 let mut i = 0;
@@ -708,9 +722,17 @@ impl Perform for TermState {
                             self.fg = self.theme.fg;
                             self.bg = self.theme.bg;
                             self.inverse = false;
+                            self.attrs = 0;
                         }
+                        1 => self.attrs |= 1,
+                        2 => self.attrs |= 2,
+                        4 => self.attrs |= 4,
                         7 => self.inverse = true,
+                        9 => self.attrs |= 8,
+                        22 => self.attrs &= !3,
+                        24 => self.attrs &= !4,
                         27 => self.inverse = false,
+                        29 => self.attrs &= !8,
                         30..=37 => self.fg = self.theme.ansi[(p[i] - 30) as usize],
                         38 if p.get(i + 1) == Some(&5) && p.len() > i + 2 => {
                             self.fg = color_256(p[i + 2], &self.theme.ansi);
@@ -1304,9 +1326,18 @@ impl App {
                     let bg = if selected { 0x52525b }
                         else if let Some(c) = search_hit { if c { 0xfacc15 } else { 0x92400e } }
                         else if is_block_cursor { self.theme.cursor } else { cell.bg };
+                    let mut base_fg = cell.fg;
+                    if (cell.attrs & 1) != 0 {
+                        if let Some(idx) = self.theme.ansi[..8].iter().position(|&c| c == base_fg) {
+                            base_fg = self.theme.ansi[idx + 8];
+                        }
+                    }
+                    if (cell.attrs & 2) != 0 {
+                        base_fg = blend(bg, base_fg, 140);
+                    }
                     let fg = if selected { 0xffffff }
                         else if let Some(c) = search_hit { if c { 0x111318 } else { 0xffffff } }
-                        else if is_block_cursor { self.theme.bg } else { cell.fg };
+                        else if is_block_cursor { self.theme.bg } else { base_fg };
                     let px0 = r.x + pad + col * self.cell_w;
                     let py0 = r.y + pad + row * self.cell_h;
 
@@ -1336,6 +1367,9 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| self.font.
                                 if tx >= 0 && ty >= 0 && (tx as usize) < (r.x + r.w).min(w) && (ty as usize) < (r.y + r.h).min(h) {
                                     let idx = (ty as usize) * w + (tx as usize);
                                     buf[idx] = blend(buf[idx], fg, a);
+                                    if (cell.attrs & 1) != 0 && (tx as usize + 1) < (r.x + r.w).min(w) {
+                                        buf[idx + 1] = blend(buf[idx + 1], fg, a / 2);
+                                    }
                                 }
                             }
                         }
@@ -1364,6 +1398,22 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| self.font.
                                 }
                             }
                             CursorStyle::Block => {}
+                        }
+                    }
+                    if (cell.attrs & 4) != 0 {
+                        let uy = (py0 + self.cell_h.saturating_sub(2)).min(r.y + r.h - 1).min(h - 1);
+                        for dx in 0..self.cell_w {
+                            if px0 + dx < (r.x + r.w).min(w) {
+                                buf[uy * w + (px0 + dx)] = fg;
+                            }
+                        }
+                    }
+                    if (cell.attrs & 8) != 0 {
+                        let sy = (py0 + self.cell_h / 2).min(r.y + r.h - 1).min(h - 1);
+                        for dx in 0..self.cell_w {
+                            if px0 + dx < (r.x + r.w).min(w) {
+                                buf[sy * w + (px0 + dx)] = fg;
+                            }
                         }
                     }
                     if let Some((uid, u0, u1, _)) = &self.hovered_url {
@@ -1584,6 +1634,17 @@ w.request_redraw();
 fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
 match event {
 WindowEvent::CloseRequested => event_loop.exit(),
+WindowEvent::Focused(focused) => {
+    if let Some(root) = &mut self.root {
+        if let Some(p) = root.find_mut(self.active_id) {
+            if p.state.lock().unwrap().focus_events {
+                let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
+                let _ = p.writer.write_all(seq);
+                let _ = p.writer.flush();
+            }
+        }
+    }
+}
 WindowEvent::ModifiersChanged(m) => self.mods = m,
 WindowEvent::Resized(sz) => {
 if (sz.width, sz.height) == self.last_win_size { return; }
