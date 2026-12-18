@@ -60,10 +60,14 @@ DESKTOP
 update-desktop-database "${APP_DIR}" 2>/dev/null || true
 
 if command -v update-alternatives >/dev/null 2>&1; then
-    read -rp "Set griTTY as default x-terminal-emulator? [y/N] " ans
-    if [[ "${ans,,}" == "y" ]]; then
-        sudo update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator /usr/local/bin/gritty 60
-        sudo update-alternatives --set x-terminal-emulator /usr/local/bin/gritty
+    if [[ "$(readlink -f /usr/bin/x-terminal-emulator 2>/dev/null)" == "/usr/local/bin/gritty" ]]; then
+        echo "==> griTTY is already set as default x-terminal-emulator."
+    else
+        read -rp "Set griTTY as default x-terminal-emulator? [y/N] " ans
+        if [[ "${ans,,}" == "y" ]]; then
+            sudo update-alternatives --install /usr/bin/x-terminal-emulator x-terminal-emulator /usr/local/bin/gritty 60
+            sudo update-alternatives --set x-terminal-emulator /usr/local/bin/gritty
+        fi
     fi
 fi
 
