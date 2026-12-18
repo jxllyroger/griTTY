@@ -264,6 +264,45 @@ struct Cell {
     attrs: u8,
 }
 
+fn char_width(ch: char) -> usize {
+    let u = ch as u32;
+    if u < 0x1100 {
+        return 1;
+    }
+    if matches!(
+        u,
+        0x1100..=0x115F
+            | 0x231A..=0x231B
+            | 0x2329..=0x232A
+            | 0x23E9..=0x23FA
+            | 0x25FD..=0x25FE
+            | 0x2600..=0x27BF
+            | 0x2934..=0x2935
+            | 0x2B05..=0x2B07
+            | 0x2B1B..=0x2B1C
+            | 0x2B50
+            | 0x2B55
+            | 0x2E80..=0x303E
+            | 0x3040..=0x33FF
+            | 0x3400..=0x4DBF
+            | 0x4E00..=0x9FFF
+            | 0xA000..=0xA4CF
+            | 0xAC00..=0xD7A3
+            | 0xF900..=0xFAFF
+            | 0xFE10..=0xFE19
+            | 0xFE30..=0xFE6F
+            | 0xFF01..=0xFF60
+            | 0xFFE0..=0xFFE6
+            | 0x1F000..=0x1FAFF
+            | 0x20000..=0x2FFFD
+            | 0x30000..=0x3FFFD
+    ) {
+        2
+    } else {
+        1
+    }
+}
+
 struct TermState {
     cols: usize,
     rows: usize,
@@ -422,7 +461,7 @@ end.0.min(line.len().saturating_sub(1))
 line.len().saturating_sub(1)
 };
 if c0 <= c1 && c0 < line.len() {
-let s: String = line[c0..=c1].iter().map(|cell| cell.ch).collect();
+let s: String = line[c0..=c1].iter().filter(|cell| cell.ch != '\0').map(|cell| cell.ch).collect();
 lines.push(s.trim_end().to_string());
 }
 }
@@ -469,13 +508,20 @@ self.cy += 1;
 impl Perform for TermState {
     fn print(&mut self, c: char) {
         self.scroll_offset = 0;
-        if self.cx >= self.cols {
+        let w = char_width(c);
+        if self.cx + w > self.cols {
+            if self.cx < self.cols {
+                self.grid[self.cy][self.cx] = self.blank();
+            }
             self.cx = 0;
             self.newline();
         }
         let (fg, bg) = if self.inverse { (self.bg, self.fg) } else { (self.fg, self.bg) };
         self.grid[self.cy][self.cx] = Cell { ch: c, fg, bg, attrs: self.attrs };
-        self.cx += 1;
+        if w == 2 && self.cx + 1 < self.cols {
+            self.grid[self.cy][self.cx + 1] = Cell { ch: '\0', fg, bg, attrs: self.attrs };
+        }
+        self.cx += w;
     }
 
     fn execute(&mut self, byte: u8) {
@@ -1350,7 +1396,7 @@ impl App {
                             }
                         }
                     }
-                    if cell.ch != ' ' {
+                    if cell.ch != ' ' && cell.ch != '\0' {
                         let key = (cell.ch, self.theme.font_size.to_bits());
 let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| self.font.rasterize(cell.ch, self.theme.font_size));
                         let gx = px0 as i32 + metrics.xmin;
