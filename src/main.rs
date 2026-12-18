@@ -60,6 +60,7 @@ fn parse_cli() -> LaunchOpts {
                        Ctrl+Shift+W               Close active pane\n  \
                        Ctrl+Shift+Arrows          Focus adjacent pane\n  \
                        Ctrl+Shift+C / V           Copy / Paste clipboard\n  \
+                       Ctrl+Shift+R               Reload config & theme\n  \
                        Ctrl++ / Ctrl+- / Ctrl+0   Zoom font in / out / reset"
                 );
                 std::process::exit(0);
@@ -279,6 +280,7 @@ struct TermState {
     cursor_visible: bool,
     cursor_style: CursorStyle,
     title: Option<String>,
+    bell_until: Option<Instant>,
     theme: Theme,
 }
 
@@ -306,6 +308,7 @@ impl TermState {
             bracketed_paste: false,
             cursor_visible: true,
             cursor_style,
+            bell_until: None,
             title: None,
             theme,
         }
@@ -454,6 +457,7 @@ impl Perform for TermState {
 
     fn execute(&mut self, byte: u8) {
         match byte {
+            0x07 => self.bell_until = Some(Instant::now() + Duration::from_millis(120)),
             b'\n' => self.newline(),
             b'\r' => self.cx = 0,
             0x08 => self.cx = self.cx.saturating_sub(1),
@@ -946,6 +950,39 @@ impl App {
         self.relayout();
     }
 
+    fn reload_config(&mut self) {
+        let new_theme = load_theme();
+        self.font = load_mono_font(new_theme.font_path.as_deref());
+        self.glyph_cache.clear();
+        self.theme = new_theme.clone();
+        self.set_zoom(self.theme.font_size);
+        if let Some(root) = &self.root {
+            let mut panes = Vec::new();
+            root.collect_panes(&mut panes);
+            for p in panes {
+                let mut st = p.state.lock().unwrap();
+                let old_fg = st.theme.fg;
+                let old_bg = st.theme.bg;
+                for row in &mut st.grid {
+                    for cell in row {
+                        if cell.fg == old_fg { cell.fg = new_theme.fg; }
+                        if cell.bg == old_bg { cell.bg = new_theme.bg; }
+                    }
+                }
+                for row in &mut st.scrollback {
+                    for cell in row {
+                        if cell.fg == old_fg { cell.fg = new_theme.fg; }
+                        if cell.bg == old_bg { cell.bg = new_theme.bg; }
+                    }
+                }
+                if st.fg == old_fg { st.fg = new_theme.fg; }
+                if st.bg == old_bg { st.bg = new_theme.bg; }
+                st.cursor_style = new_theme.cursor_style;
+                st.theme = new_theme.clone();
+            }
+        }
+    }
+
     fn relayout(&mut self) {
         let Some(win) = &self.window else { return };
         let sz = win.inner_size();
@@ -993,17 +1030,28 @@ impl App {
         let multi = panes.len() > 1;
         let pad = self.theme.padding;
 
+        let mut bell_active = false;
         for p in panes {
             let active = p.id == self.active_id;
             let r = p.rect;
+            let st = p.state.lock().unwrap();
+            let ringing = st.bell_until.map(|t| Instant::now() < t).unwrap_or(false);
+            if ringing {
+                bell_active = true;
+            }
             for py in r.y..(r.y + r.h).min(h) {
                 for px in r.x..(r.x + r.w).min(w) {
+                    let is_edge = px < r.x + 2 || px + 2 >= r.x + r.w || py < r.y + 2 || py + 2 >= r.y + r.h;
                     let is_border = multi && (px == r.x || px + 1 == r.x + r.w || py == r.y || py + 1 == r.y + r.h);
-                    buf[py * w + px] = if is_border && active { 0x71717a } else { self.theme.bg };
+                    buf[py * w + px] = if ringing && is_edge {
+                        self.theme.cursor
+                    } else if is_border && active {
+                        0x71717a
+                    } else {
+                        self.theme.bg
+                    };
                 }
             }
-
-            let st = p.state.lock().unwrap();
             if active {
                 let desired = st.title.clone().unwrap_or_else(|| "griTTY".into());
                 if desired != self.last_title {
@@ -1180,6 +1228,13 @@ sx += 7;
 }
 }
 let _ = buf.present();
+if bell_active {
+    let wake_proxy = self.proxy.clone();
+    thread::spawn(move || {
+        thread::sleep(Duration::from_millis(125));
+        let _ = wake_proxy.send_event((usize::MAX - 1, false));
+    });
+}
 }
 }
 fn blend(bg: u32, fg: u32, a: u32) -> u32 {
@@ -1205,6 +1260,12 @@ self.relayout();
 }
 }
 fn user_event(&mut self, event_loop: &ActiveEventLoop, (id, exited): (usize, bool)) {
+if id == usize::MAX - 1 {
+    if let Some(w) = &self.window {
+        w.request_redraw();
+    }
+    return;
+}
 if id == usize::MAX {
     if self.selecting {
         let (px, py) = self.cursor_px;
@@ -1577,6 +1638,11 @@ paste_to_pane(p, &o.stdout);
 }
 }
 }
+return;
+}
+"r" => {
+self.reload_config();
+if let Some(w) = &self.window { w.request_redraw(); }
 return;
 }
 "c" => {
