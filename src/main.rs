@@ -1,4 +1,4 @@
-use fontdue::{Font, FontSettings};
+use fontdue::{Font, FontSettings, Metrics};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::Deserialize;
 use softbuffer::{Context, Surface};
@@ -20,7 +20,7 @@ use winit::{
     event::{ElementState, Modifiers, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, EventLoop, EventLoopProxy},
     keyboard::{Key, NamedKey},
-    window::{Icon, Window, WindowId},
+    window::{CursorIcon, Icon, Window, WindowId},
 };
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -307,6 +307,34 @@ impl TermState {
             c1 += 1;
         }
         Some(((c0, row), (c1, row)))
+    }
+
+    fn url_at(&self, col: usize, row: usize) -> Option<(usize, usize, String)> {
+        let line = self.visible_line(row)?;
+        if col >= line.len() {
+            return None;
+        }
+        let text: String = line.iter().map(|c| c.ch).collect();
+        let mut idx = 0;
+        while let Some(pos) = text[idx..].find("http") {
+            let start = idx + pos;
+            let rest = &text[start..];
+            if rest.starts_with("http://") || rest.starts_with("https://") {
+                let len = rest
+                    .chars()
+                    .take_while(|c| !c.is_whitespace() && !"\"\'<>()[]{}".contains(*c))
+                    .count();
+                let end = start + len.saturating_sub(1);
+                if col >= start && col <= end {
+                    let url: String = line[start..=end].iter().map(|c| c.ch).collect();
+                    return Some((start, end, url));
+                }
+                idx = start + len.max(1);
+            } else {
+                idx = start + 4;
+            }
+        }
+        None
     }
 
     fn extract_selection(&self, a: (usize, usize), b: (usize, usize)) -> String {
@@ -788,6 +816,8 @@ struct App {
     next_id: usize,
     proxy: EventLoopProxy<(usize, bool)>,
     font: Font,
+    glyph_cache: HashMap<(char, u32), (Metrics, Vec<u8>)>,
+    hovered_url: Option<(usize, usize, usize, String)>,
     theme: Theme,
     cell_w: usize,
     cell_h: usize,
@@ -931,7 +961,8 @@ impl App {
                         }
                     }
                     if cell.ch != ' ' {
-                        let (metrics, bitmap) = self.font.rasterize(cell.ch, self.theme.font_size);
+                        let key = (cell.ch, self.theme.font_size.to_bits());
+let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| self.font.rasterize(cell.ch, self.theme.font_size));
                         let gx = px0 as i32 + metrics.xmin;
                         let gy = py0 as i32 + (self.cell_h as i32 - 4)
                             - metrics.height as i32
@@ -946,6 +977,16 @@ impl App {
                                 if tx >= 0 && ty >= 0 && (tx as usize) < (r.x + r.w).min(w) && (ty as usize) < (r.y + r.h).min(h) {
                                     let idx = (ty as usize) * w + (tx as usize);
                                     buf[idx] = blend(buf[idx], fg, a);
+                                }
+                            }
+                        }
+                    }
+                    if let Some((uid, u0, u1, _)) = &self.hovered_url {
+                        if *uid == p.id && row == self.cursor_px.1.saturating_sub(r.y + pad) / self.cell_h && col >= *u0 && col <= *u1 {
+                            let uy = (py0 + self.cell_h.saturating_sub(2)).min(r.y + r.h - 1).min(h - 1);
+                            for dx in 0..self.cell_w {
+                                if px0 + dx < (r.x + r.w).min(w) {
+                                    buf[uy * w + (px0 + dx)] = fg;
                                 }
                             }
                         }
@@ -1071,6 +1112,30 @@ w.request_redraw();
 WindowEvent::CursorMoved { position, .. } => {
 let (px, py) = (position.x.max(0.0) as usize, position.y.max(0.0) as usize);
 self.cursor_px = (px, py);
+let mut new_hover = None;
+if let Some(root) = &self.root {
+    let mut panes = Vec::new();
+    root.collect_panes(&mut panes);
+    for p in panes {
+        if px >= p.rect.x && px < p.rect.x + p.rect.w && py >= p.rect.y && py < p.rect.y + p.rect.h {
+            let st = p.state.lock().unwrap();
+            let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
+            let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
+            if let Some((u0, u1, url)) = st.url_at(c, r) {
+                new_hover = Some((p.id, u0, u1, url));
+            }
+            break;
+        }
+    }
+}
+if new_hover != self.hovered_url {
+    let is_link = new_hover.is_some();
+    self.hovered_url = new_hover;
+    if let Some(w) = &self.window {
+        w.set_cursor(if is_link { CursorIcon::Pointer } else { CursorIcon::Text });
+        w.request_redraw();
+    }
+}
 if self.scrollbar_drag {
 if let Some(root) = &mut self.root {
 if let Some(p) = root.find_mut(self.active_id) {
@@ -1173,6 +1238,12 @@ _ => {}
 }
 if let Some(w) = &self.window { w.request_redraw(); }
 return;
+}
+if self.mods.state().control_key() {
+    if let Some((_, _, _, ref url)) = self.hovered_url {
+        let _ = Command::new("xdg-open").arg(url).spawn();
+        return;
+    }
 }
 let (px, py) = self.cursor_px;
 if let Some(root) = &self.root {
@@ -1431,6 +1502,8 @@ active_id: 0,
 next_id: 1,
 proxy,
 font,
+        glyph_cache: HashMap::new(),
+        hovered_url: None,
 theme,
 cell_w,
 cell_h,
