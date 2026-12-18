@@ -902,15 +902,22 @@ struct CtxMenu {
     hover: Option<usize>,
 }
 
-const MENU_ITEMS: [(&str, &str); 5] = [
+const MENU_ITEMS: [(&str, &str); 6] = [
     ("Copy", "Ctrl+Shift+C"),
     ("Paste", "Ctrl+Shift+V"),
+    ("Find...", "Ctrl+Shift+F"),
     ("Split Vertical", "Ctrl+Shift+E"),
     ("Split Horizontal", "Ctrl+Shift+O"),
     ("Close Pane", "Ctrl+Shift+W"),
 ];
 const MENU_W: usize = 215;
 const MENU_ROW_H: usize = 26;
+
+struct SearchState {
+    query: String,
+    matches: Vec<(usize, usize, usize)>,
+    current: usize,
+}
 
 struct App {
     opts: LaunchOpts,
@@ -937,11 +944,84 @@ struct App {
     last_title: String,
     last_win_size: (u32, u32),
     menu: Option<CtxMenu>,
+    search: Option<SearchState>,
     window: Option<Rc<Window>>,
     surface: Option<Surface<Rc<Window>, Rc<Window>>>,
 }
 
 impl App {
+    fn rebuild_search(&mut self) {
+        let Some(search) = &mut self.search else { return };
+        search.matches.clear();
+        search.current = 0;
+        let q = search.query.to_lowercase();
+        if q.is_empty() { return; }
+        let Some(root) = &self.root else { return };
+        let mut panes = Vec::new();
+        root.collect_panes(&mut panes);
+        let Some(p) = panes.into_iter().find(|p| p.id == self.active_id) else { return };
+        let mut st = p.state.lock().unwrap();
+        let total = if st.alt_grid.is_some() { st.rows } else { st.scrollback.len() + st.rows };
+        let qc: Vec<char> = q.chars().collect();
+        let ql = qc.len();
+        for abs_r in 0..total {
+            let Some(line) = st.abs_line(abs_r) else { continue };
+            let rc: Vec<char> = line.iter().map(|c| c.ch.to_lowercase().next().unwrap_or(c.ch)).collect();
+            if rc.len() < ql { continue; }
+            let mut c = 0;
+            while c + ql <= rc.len() {
+                if rc[c..c + ql] == qc[..] {
+                    search.matches.push((abs_r, c, c + ql - 1));
+                    c += ql;
+                } else {
+                    c += 1;
+                }
+            }
+        }
+        if !search.matches.is_empty() {
+            search.current = search.matches.len() - 1;
+            let tgt = search.matches[search.current].0;
+            if st.alt_grid.is_none() {
+                let sb = st.scrollback.len();
+                let top = tgt.saturating_sub(st.rows / 2);
+                st.scroll_offset = sb.saturating_sub(top).min(sb);
+            }
+        }
+    }
+
+    fn open_search(&mut self) {
+        let prefill = if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, &self.root) {
+            if a != b {
+                let mut panes = Vec::new();
+                root.collect_panes(&mut panes);
+                panes.into_iter().find(|p| p.id == self.active_id)
+                    .map(|p| p.state.lock().unwrap().extract_selection(a, b).lines().next().unwrap_or("").to_string())
+                    .unwrap_or_default()
+            } else { String::new() }
+        } else { String::new() };
+        self.search = Some(SearchState { query: prefill, matches: Vec::new(), current: 0 });
+        self.rebuild_search();
+    }
+
+    fn step_search(&mut self, delta: isize) {
+        let Some(search) = &mut self.search else { return };
+        if search.matches.is_empty() { return; }
+        let len = search.matches.len() as isize;
+        search.current = (search.current as isize + delta).rem_euclid(len) as usize;
+        let tgt = search.matches[search.current].0;
+        let Some(root) = &self.root else { return };
+        let mut panes = Vec::new();
+        root.collect_panes(&mut panes);
+        if let Some(p) = panes.into_iter().find(|p| p.id == self.active_id) {
+            let mut st = p.state.lock().unwrap();
+            if st.alt_grid.is_none() {
+                let sb = st.scrollback.len();
+                let top = tgt.saturating_sub(st.rows / 2);
+                st.scroll_offset = sb.saturating_sub(top).min(sb);
+            }
+        }
+    }
+
     fn set_zoom(&mut self, new_size: f32) {
         self.theme.font_size = new_size.clamp(8.0, 48.0);
         let (metrics, _) = self.font.rasterize('M', self.theme.font_size);
@@ -1084,22 +1164,21 @@ impl App {
                 for col in 0..st.cols.min(line.len()) {
                     let cell = line[col];
                     let selected = active && is_sel(self.sel_start, self.sel_end, col, abs_row);
+                    let search_hit = if active {
+                        self.search.as_ref().and_then(|s| {
+                            s.matches.iter().enumerate()
+                                .find(|(_, (mr, c0, c1))| *mr == abs_row && col >= *c0 && col <= *c1)
+                                .map(|(idx, _)| idx == s.current)
+                        })
+                    } else { None };
                     let is_cursor = active && st.cursor_visible && st.scroll_offset == 0 && row == st.cy && col == st.cx;
                     let is_block_cursor = is_cursor && st.cursor_style == CursorStyle::Block;
-                    let bg = if selected {
-                        0x52525b
-                    } else if is_block_cursor {
-                        self.theme.cursor
-                    } else {
-                        cell.bg
-                    };
-                    let fg = if selected {
-                        0xffffff
-                    } else if is_block_cursor {
-                        self.theme.bg
-                    } else {
-                        cell.fg
-                    };
+                    let bg = if selected { 0x52525b }
+                        else if let Some(c) = search_hit { if c { 0xfacc15 } else { 0x92400e } }
+                        else if is_block_cursor { self.theme.cursor } else { cell.bg };
+                    let fg = if selected { 0xffffff }
+                        else if let Some(c) = search_hit { if c { 0x111318 } else { 0xffffff } }
+                        else if is_block_cursor { self.theme.bg } else { cell.fg };
                     let px0 = r.x + pad + col * self.cell_w;
                     let py0 = r.y + pad + row * self.cell_h;
 
@@ -1170,6 +1249,59 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| self.font.
                         }
                     }
                 }
+            }
+        }
+
+        if let Some(s) = &self.search {
+            let bar_h = 30usize;
+            let bar_w = 340usize.min(w.saturating_sub(16));
+            let bx = w.saturating_sub(bar_w + 12);
+            let by = h.saturating_sub(bar_h + 10);
+            for dy in 0..bar_h {
+                for dx in 0..bar_w {
+                    let bdr = dx == 0 || dx + 1 == bar_w || dy == 0 || dy + 1 == bar_h;
+                    buf[(by + dy) * w + (bx + dx)] = if bdr { 0x71717a } else { 0x18181b };
+                }
+            }
+            let status = if s.query.is_empty() { "Find...".to_string() }
+                else if s.matches.is_empty() { "0/0".to_string() }
+                else { format!("{}/{}", s.current + 1, s.matches.len()) };
+            let mut sx = bx + bar_w - 10 - status.len() * 7;
+            for ch in status.chars() {
+                let (met, bmp) = self.font.rasterize(ch, 12.0);
+                let gx = sx as i32 + met.xmin;
+                let gy = by as i32 + 20 - met.height as i32 - met.ymin;
+                for by_i in 0..met.height {
+                    for bx_i in 0..met.width {
+                        let a = bmp[by_i * met.width + bx_i] as u32;
+                        if a > 0 && gx + bx_i as i32 >= 0 && gy + by_i as i32 >= 0 {
+                            let idx = (gy as usize + by_i) * w + (gx as usize + bx_i);
+                            buf[idx] = blend(buf[idx], 0x9ca3af, a);
+                        }
+                    }
+                }
+                sx += 7;
+            }
+            let prompt = format!("Find: {}", s.query);
+            let max_c = (bar_w.saturating_sub(24 + status.len() * 7)) / 8;
+            let vis: String = prompt.chars().rev().take(max_c).collect::<Vec<_>>().into_iter().rev().collect();
+            let mut cx = bx + 10;
+            for ch in vis.chars() {
+                if ch != ' ' {
+                    let (met, bmp) = self.font.rasterize(ch, 13.5);
+                    let gx = cx as i32 + met.xmin;
+                    let gy = by as i32 + 20 - met.height as i32 - met.ymin;
+                    for by_i in 0..met.height {
+                        for bx_i in 0..met.width {
+                            let a = bmp[by_i * met.width + bx_i] as u32;
+                            if a > 0 && gx + bx_i as i32 >= 0 && gy + by_i as i32 >= 0 {
+                                let idx = (gy as usize + by_i) * w + (gx as usize + bx_i);
+                                buf[idx] = blend(buf[idx], 0xffffff, a);
+                            }
+                        }
+                    }
+                }
+                cx += 8;
             }
         }
 
@@ -1435,8 +1567,11 @@ paste_to_pane(p, &o.stdout);
 }
 }
 }
-2 | 3 => {
-let vert = idx == 2;
+2 => {
+self.open_search();
+}
+3 | 4 => {
+let vert = idx == 3;
 let new_id = self.next_id;
 self.next_id += 1;
 if let Some(root) = &mut self.root {
@@ -1448,7 +1583,7 @@ self.sel_end = None;
 }
 self.relayout();
 }
-4 => {
+5 => {
 if let Some(root) = self.root.take() {
 let (next_root, _) = close_pane(root, self.active_id);
 match next_root {
@@ -1645,6 +1780,11 @@ self.reload_config();
 if let Some(w) = &self.window { w.request_redraw(); }
 return;
 }
+"f" | "\u{6}" => {
+self.open_search();
+if let Some(w) = &self.window { w.request_redraw(); }
+return;
+}
 "c" => {
 if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, &mut self.root) {
 if a != b {
@@ -1682,6 +1822,29 @@ return;
 }
 _ => {}
 }
+}
+if self.search.is_some() {
+    match &event.logical_key {
+        Key::Named(NamedKey::Escape) => { self.search = None; }
+        Key::Named(NamedKey::Enter) | Key::Named(NamedKey::ArrowUp)
+            if shift || matches!(event.logical_key, Key::Named(NamedKey::ArrowUp)) => { self.step_search(-1); }
+        Key::Named(NamedKey::Enter) | Key::Named(NamedKey::ArrowDown) => { self.step_search(1); }
+        Key::Named(NamedKey::Backspace) => {
+            if let Some(s) = &mut self.search { if ctrl { s.query.clear(); } else { s.query.pop(); } }
+            self.rebuild_search();
+        }
+        Key::Named(NamedKey::Space) => {
+            if let Some(s) = &mut self.search { s.query.push(' '); }
+            self.rebuild_search();
+        }
+        Key::Character(txt) if !ctrl => {
+            if let Some(s) = &mut self.search { s.query.push_str(txt.as_str()); }
+            self.rebuild_search();
+        }
+        _ => {}
+    }
+    if let Some(w) = &self.window { w.request_redraw(); }
+    return;
 }
 if ctrl && !shift && event.logical_key == Key::Named(NamedKey::Insert) {
     if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, &mut self.root) {
@@ -1832,6 +1995,7 @@ last_click: None,
 last_title: String::new(),
         last_win_size: (0, 0),
 menu: None,
+        search: None,
 window: None,
 surface: None,
 };
