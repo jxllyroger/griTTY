@@ -83,12 +83,30 @@ fn parse_cli() -> LaunchOpts {
     opts
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum CursorStyle {
+    Block,
+    Underline,
+    Bar,
+}
+
+impl CursorStyle {
+    fn from_str(s: &str) -> Self {
+        match s.trim().to_lowercase().as_str() {
+            "bar" | "beam" | "line" => CursorStyle::Bar,
+            "underline" | "under" => CursorStyle::Underline,
+            _ => CursorStyle::Block,
+        }
+    }
+}
+
 #[derive(Deserialize, Default)]
 struct RawConfig {
     font_size: Option<f32>,
     font_path: Option<String>,
     padding: Option<usize>,
     scrollback_lines: Option<usize>,
+    cursor_style: Option<String>,
     background: Option<String>,
     foreground: Option<String>,
     cursor: Option<String>,
@@ -102,6 +120,7 @@ struct Theme {
     font_path: Option<String>,
     padding: usize,
     scrollback_lines: usize,
+    cursor_style: CursorStyle,
     bg: u32,
     fg: u32,
     cursor: u32,
@@ -141,6 +160,7 @@ fn load_theme() -> Theme {
         font_path: None,
         padding: 8,
         scrollback_lines: 10_000,
+        cursor_style: CursorStyle::Block,
         bg: *xres.get("background").unwrap_or(&DEFAULT_BG),
         fg: *xres.get("foreground").unwrap_or(&DEFAULT_FG),
         cursor: *xres.get("cursorcolor").unwrap_or(&DEFAULT_CURSOR),
@@ -188,6 +208,9 @@ fn load_theme() -> Theme {
             }
             if let Some(sb) = raw.scrollback_lines {
                 theme.scrollback_lines = sb;
+            }
+            if let Some(cs) = raw.cursor_style.as_deref() {
+                theme.cursor_style = CursorStyle::from_str(cs);
             }
             if let Some(c) = raw.background.as_deref().and_then(parse_hex) {
                 theme.bg = c;
@@ -254,6 +277,7 @@ struct TermState {
     inverse: bool,
     bracketed_paste: bool,
     cursor_visible: bool,
+    cursor_style: CursorStyle,
     title: Option<String>,
     theme: Theme,
 }
@@ -265,7 +289,7 @@ impl TermState {
 
     fn new(cols: usize, rows: usize, theme: Theme) -> Self {
         let blank = Cell { ch: ' ', fg: theme.fg, bg: theme.bg };
-        let (fg, bg) = (theme.fg, theme.bg);
+        let (fg, bg, cursor_style) = (theme.fg, theme.bg, theme.cursor_style);
         Self {
             cols,
             rows,
@@ -281,6 +305,7 @@ impl TermState {
             inverse: false,
             bracketed_paste: false,
             cursor_visible: true,
+            cursor_style,
             title: None,
             theme,
         }
@@ -449,6 +474,17 @@ impl Perform for TermState {
         let p: Vec<u16> = params.iter().map(|s| s[0]).collect();
         let first = p.first().copied().unwrap_or(0);
         let blank = self.blank();
+
+        if intermediates == [b' '] && action == 'q' {
+            self.cursor_style = match first {
+                0 => self.theme.cursor_style,
+                1 | 2 => CursorStyle::Block,
+                3 | 4 => CursorStyle::Underline,
+                5 | 6 => CursorStyle::Bar,
+                _ => self.cursor_style,
+            };
+            return;
+        }
 
         if intermediates == [b'?'] {
             if first == 25 {
@@ -1001,16 +1037,17 @@ impl App {
                     let cell = line[col];
                     let selected = active && is_sel(self.sel_start, self.sel_end, col, abs_row);
                     let is_cursor = active && st.cursor_visible && st.scroll_offset == 0 && row == st.cy && col == st.cx;
+                    let is_block_cursor = is_cursor && st.cursor_style == CursorStyle::Block;
                     let bg = if selected {
                         0x52525b
-                    } else if is_cursor {
+                    } else if is_block_cursor {
                         self.theme.cursor
                     } else {
                         cell.bg
                     };
                     let fg = if selected {
                         0xffffff
-                    } else if is_cursor {
+                    } else if is_block_cursor {
                         self.theme.bg
                     } else {
                         cell.fg
@@ -1046,6 +1083,32 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| self.font.
                                     buf[idx] = blend(buf[idx], fg, a);
                                 }
                             }
+                        }
+                    }
+                    if is_cursor && !is_block_cursor {
+                        match st.cursor_style {
+                            CursorStyle::Bar => {
+                                let bar_w = 2usize;
+                                for dy in 0..self.cell_h {
+                                    for dx in 0..bar_w {
+                                        if px0 + dx < (r.x + r.w).min(w) && py0 + dy < (r.y + r.h).min(h) {
+                                            buf[(py0 + dy) * w + (px0 + dx)] = self.theme.cursor;
+                                        }
+                                    }
+                                }
+                            }
+                            CursorStyle::Underline => {
+                                let uh = 2usize;
+                                let uy0 = py0 + self.cell_h.saturating_sub(uh);
+                                for dy in 0..uh {
+                                    for dx in 0..self.cell_w {
+                                        if px0 + dx < (r.x + r.w).min(w) && uy0 + dy < (r.y + r.h).min(h) {
+                                            buf[(uy0 + dy) * w + (px0 + dx)] = self.theme.cursor;
+                                        }
+                                    }
+                                }
+                            }
+                            CursorStyle::Block => {}
                         }
                     }
                     if let Some((uid, u0, u1, _)) = &self.hovered_url {
@@ -1553,6 +1616,27 @@ return;
 }
 _ => {}
 }
+}
+if ctrl && !shift && event.logical_key == Key::Named(NamedKey::Insert) {
+    if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, &mut self.root) {
+        if a != b {
+            if let Some(p) = root.find_mut(self.active_id) {
+                let txt = p.state.lock().unwrap().extract_selection(a, b);
+                set_xclip("clipboard", &txt);
+            }
+        }
+    }
+    return;
+}
+if shift && !ctrl && event.logical_key == Key::Named(NamedKey::Insert) {
+    if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "clipboard"]).output() {
+        if let Some(root) = &mut self.root {
+            if let Some(p) = root.find_mut(self.active_id) {
+                paste_to_pane(p, &o.stdout);
+            }
+        }
+    }
+    return;
 }
 if shift && !ctrl {
     let sb_action = match event.logical_key {
