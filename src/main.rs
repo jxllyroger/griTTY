@@ -1928,7 +1928,7 @@ Key::Named(NamedKey::F9) => Some(b"\x1b[20~".to_vec()),
 Key::Named(NamedKey::F10) => Some(b"\x1b[21~".to_vec()),
 Key::Named(NamedKey::F11) => Some(b"\x1b[23~".to_vec()),
 Key::Named(NamedKey::F12) => Some(b"\x1b[24~".to_vec()),
-Key::Character(ref s) if ctrl => {
+Key::Character(ref s) if ctrl && !shift => {
 let b = s.as_bytes().first().copied().unwrap_or(0).to_ascii_lowercase();
 if (b'a'..=b'z').contains(&b) { Some(vec![b - b'a' + 1]) } else { None }
 }
