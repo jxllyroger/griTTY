@@ -526,9 +526,9 @@ struct Pane {
 }
 
 impl Pane {
-    fn spawn(id: usize, theme: &Theme, opts: &LaunchOpts, proxy: EventLoopProxy<(usize, bool)>) -> Self {
+    fn spawn(id: usize, cols: usize, rows: usize, theme: &Theme, opts: &LaunchOpts, proxy: EventLoopProxy<(usize, bool)>) -> Self {
         let pty_sys = native_pty_system();
-        let sz = PtySize { rows: 24, cols: 80, pixel_width: 0, pixel_height: 0 };
+        let sz = PtySize { rows: rows as u16, cols: cols as u16, pixel_width: 0, pixel_height: 0 };
         let pair = pty_sys.openpty(sz).unwrap();
 
         let mut cmd = if let Some(args) = &opts.exec_cmd {
@@ -548,7 +548,7 @@ impl Pane {
         cmd.env("COLORTERM", "truecolor");
         let _ = pair.slave.spawn_command(cmd).unwrap();
 
-        let state = Arc::new(Mutex::new(TermState::new(80, 24, theme.clone())));
+        let state = Arc::new(Mutex::new(TermState::new(cols, rows, theme.clone())));
         let st_bg = state.clone();
         let mut reader = pair.master.try_clone_reader().unwrap();
         let writer = pair.master.take_writer().unwrap();
@@ -648,9 +648,9 @@ proxy: &EventLoopProxy<(usize, bool)>,
 if let Node::Leaf(p) = self {
 if p.id == target {
 let default_opts = LaunchOpts::default();
-let placeholder = Node::Leaf(Pane::spawn(new_id, theme, &default_opts, proxy.clone()));
+let placeholder = Node::Leaf(Pane::spawn(new_id, 80, 24, theme, &default_opts, proxy.clone()));
 let old = std::mem::replace(self, placeholder);
-let second = Node::Leaf(Pane::spawn(new_id, theme, &default_opts, proxy.clone()));
+let second = Node::Leaf(Pane::spawn(new_id, 80, 24, theme, &default_opts, proxy.clone()));
 *self = Node::Split { vertical, a: Box::new(old), b: Box::new(second) };
 return true;
 }
@@ -775,6 +775,7 @@ const MENU_W: usize = 215;
 const MENU_ROW_H: usize = 26;
 
 struct App {
+    opts: LaunchOpts,
     root: Option<Node>,
     active_id: usize,
     next_id: usize,
@@ -1034,7 +1035,14 @@ fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: Win
 match event {
 WindowEvent::CloseRequested => event_loop.exit(),
 WindowEvent::ModifiersChanged(m) => self.mods = m,
-WindowEvent::Resized(_) => {
+WindowEvent::Resized(sz) => {
+if self.root.is_none() && sz.width > 0 && sz.height > 0 {
+    let pad2 = self.theme.padding * 2;
+    let cols = ((sz.width as usize).saturating_sub(pad2) / self.cell_w).max(2);
+    let rows = ((sz.height as usize).saturating_sub(pad2) / self.cell_h).max(2);
+    let first = Pane::spawn(0, cols, rows, &self.theme, &self.opts, self.proxy.clone());
+    self.root = Some(Node::Leaf(first));
+}
 self.relayout();
 if let Some(w) = &self.window {
 w.request_redraw();
@@ -1395,9 +1403,9 @@ let cell_w = metrics.advance_width.ceil() as usize;
 let cell_h = (theme.font_size * 1.25).ceil() as usize;
 let event_loop = EventLoop::<(usize, bool)>::with_user_event().build().unwrap();
 let proxy = event_loop.create_proxy();
-let first_pane = Pane::spawn(0, &theme, &opts, proxy.clone());
 let mut app = App {
-root: Some(Node::Leaf(first_pane)),
+opts,
+        root: None,
 active_id: 0,
 next_id: 1,
 proxy,
