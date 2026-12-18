@@ -1041,21 +1041,39 @@ fn set_xclip(selection: &str, text: &str) {
     }
 }
 
-fn load_mono_font(custom: Option<&str>) -> Font {
+fn load_fonts(custom: Option<&str>) -> Vec<Font> {
     let defaults = [
         "/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf",
         "/usr/share/fonts/TTF/DejaVuSansMono.ttf",
         "/usr/share/fonts/truetype/liberation/LiberationMono-Regular.ttf",
         "/usr/share/fonts/noto/NotoSansMono-Regular.ttf",
     ];
+    let mut fonts = Vec::new();
     for path in custom.into_iter().chain(defaults) {
         if let Ok(bytes) = fs::read(path) {
             if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
-                return font;
+                fonts.push(font);
+                break;
             }
         }
     }
-    panic!("No monospace .ttf font found");
+    if fonts.is_empty() {
+        panic!("No monospace .ttf font found");
+    }
+    let fallbacks = [
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
+        "/usr/share/fonts/truetype/noto/NotoSansSymbols-Regular.ttf",
+        "/usr/share/fonts/truetype/ancient-scripts/Symbola_hint.ttf",
+        "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
+    ];
+    for path in fallbacks {
+        if let Ok(bytes) = fs::read(path) {
+            if let Ok(font) = Font::from_bytes(bytes, FontSettings::default()) {
+                fonts.push(font);
+            }
+        }
+    }
+    fonts
 }
 
 fn make_window_icon() -> Option<Icon> {
@@ -1122,7 +1140,7 @@ struct App {
     active_id: usize,
     next_id: usize,
     proxy: EventLoopProxy<(usize, bool)>,
-    font: Font,
+    fonts: Vec<Font>,
     glyph_cache: HashMap<(char, u32), (Metrics, Vec<u8>)>,
     hovered_url: Option<(usize, usize, usize, String)>,
     theme: Theme,
@@ -1218,9 +1236,18 @@ impl App {
         }
     }
 
+fn rasterize_glyph(fonts: &[Font], ch: char, size: f32) -> (Metrics, Vec<u8>) {
+    for f in fonts {
+        if f.lookup_glyph_index(ch) != 0 {
+            return f.rasterize(ch, size);
+        }
+    }
+    fonts[0].rasterize(ch, size)
+}
+
     fn set_zoom(&mut self, new_size: f32) {
         self.theme.font_size = new_size.clamp(8.0, 48.0);
-        let (metrics, _) = self.font.rasterize('M', self.theme.font_size);
+        let (metrics, _) = self.fonts[0].rasterize('M', self.theme.font_size);
         self.cell_w = metrics.advance_width.ceil() as usize;
         self.cell_h = (self.theme.font_size * 1.25).ceil() as usize;
         self.relayout();
@@ -1228,7 +1255,7 @@ impl App {
 
     fn reload_config(&mut self) {
         let new_theme = load_theme();
-        self.font = load_mono_font(new_theme.font_path.as_deref());
+        self.fonts = load_fonts(new_theme.font_path.as_deref());
         self.glyph_cache.clear();
         self.theme = new_theme.clone();
         self.set_zoom(self.theme.font_size);
@@ -1398,7 +1425,7 @@ impl App {
                     }
                     if cell.ch != ' ' && cell.ch != '\0' {
                         let key = (cell.ch, self.theme.font_size.to_bits());
-let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| self.font.rasterize(cell.ch, self.theme.font_size));
+let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rasterize_glyph(&self.fonts, cell.ch, self.theme.font_size));
                         let gx = px0 as i32 + metrics.xmin;
                         let gy = py0 as i32 + (self.cell_h as i32 - 4)
                             - metrics.height as i32
@@ -1492,7 +1519,7 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| self.font.
                 else { format!("{}/{}", s.current + 1, s.matches.len()) };
             let mut sx = bx + bar_w - 10 - status.len() * 7;
             for ch in status.chars() {
-                let (met, bmp) = self.font.rasterize(ch, 12.0);
+                let (met, bmp) = Self::rasterize_glyph(&self.fonts, ch, 12.0);
                 let gx = sx as i32 + met.xmin;
                 let gy = by as i32 + 20 - met.height as i32 - met.ymin;
                 for by_i in 0..met.height {
@@ -1512,7 +1539,7 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| self.font.
             let mut cx = bx + 10;
             for ch in vis.chars() {
                 if ch != ' ' {
-                    let (met, bmp) = self.font.rasterize(ch, 13.5);
+                    let (met, bmp) = Self::rasterize_glyph(&self.fonts, ch, 13.5);
                     let gx = cx as i32 + met.xmin;
                     let gy = by as i32 + 20 - met.height as i32 - met.ymin;
                     for by_i in 0..met.height {
@@ -1550,7 +1577,7 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| self.font.
                 }
                 let mut cx = mx + 10;
                 for ch in label.chars() {
-                    if ch != ' ' {let (met, bmp) = self.font.rasterize(ch, 13.5);
+                    if ch != ' ' {let (met, bmp) = Self::rasterize_glyph(&self.fonts, ch, 13.5);
 let gx = cx as i32 + met.xmin;
 let gy = ry as i32 + 18 - met.height as i32 - met.ymin;
 for by in 0..met.height {
@@ -1567,7 +1594,7 @@ cx += 8;
 }
 let mut sx = mx + MENU_W - 10 - shortcut.len() * 7;
 for ch in shortcut.chars() {
-let (met, bmp) = self.font.rasterize(ch, 11.5);
+let (met, bmp) = Self::rasterize_glyph(&self.fonts, ch, 11.5);
 let gx = sx as i32 + met.xmin;
 let gy = ry as i32 + 17 - met.height as i32 - met.ymin;
 for by in 0..met.height {
@@ -2303,8 +2330,8 @@ _ => {}
 fn main() {
 let opts = parse_cli();
 let theme = load_theme();
-let font = load_mono_font(theme.font_path.as_deref());
-let (metrics, _) = font.rasterize('M', theme.font_size);
+let fonts = load_fonts(theme.font_path.as_deref());
+let (metrics, _) = fonts[0].rasterize('M', theme.font_size);
 let cell_w = metrics.advance_width.ceil() as usize;
 let cell_h = (theme.font_size * 1.25).ceil() as usize;
 let event_loop = EventLoop::<(usize, bool)>::with_user_event().build().unwrap();
@@ -2325,7 +2352,7 @@ opts,
 active_id: 0,
 next_id: 1,
 proxy,
-font,
+fonts,
         glyph_cache: HashMap::new(),
         hovered_url: None,
 theme,
