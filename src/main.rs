@@ -638,6 +638,62 @@ impl Perform for TermState {
                 2 => self.grid[self.cy] = vec![blank; self.cols],
                 _ => {}
             },
+            'd' => {
+                let r = first.max(1) as usize - 1;
+                self.cy = r.min(self.rows - 1);
+            }
+            '@' => {
+                let n = (first.max(1) as usize).min(self.cols - self.cx);
+                let row = &mut self.grid[self.cy];
+                row.drain((self.cols - n)..self.cols);
+                for _ in 0..n {
+                    row.insert(self.cx, blank);
+                }
+            }
+            'P' => {
+                let n = (first.max(1) as usize).min(self.cols - self.cx);
+                let row = &mut self.grid[self.cy];
+                row.drain(self.cx..(self.cx + n));
+                row.resize(self.cols, blank);
+            }
+            'X' => {
+                let n = (first.max(1) as usize).min(self.cols - self.cx);
+                for c in self.cx..(self.cx + n) {
+                    self.grid[self.cy][c] = blank;
+                }
+            }
+            'L' => {
+                let n = (first.max(1) as usize).min(self.rows - self.cy);
+                for _ in 0..n {
+                    self.grid.pop();
+                    self.grid.insert(self.cy, vec![blank; self.cols]);
+                }
+            }
+            'M' => {
+                let n = (first.max(1) as usize).min(self.rows - self.cy);
+                self.grid.drain(self.cy..(self.cy + n));
+                self.grid.resize(self.rows, vec![blank; self.cols]);
+            }
+            'S' => {
+                let n = (first.max(1) as usize).min(self.rows);
+                for _ in 0..n {
+                    let top = self.grid.remove(0);
+                    if self.alt_grid.is_none() && self.theme.scrollback_lines > 0 {
+                        if self.scrollback.len() >= self.theme.scrollback_lines {
+                            self.scrollback.pop_front();
+                        }
+                        self.scrollback.push_back(top);
+                    }
+                    self.grid.push(vec![blank; self.cols]);
+                }
+            }
+            'T' => {
+                let n = (first.max(1) as usize).min(self.rows);
+                for _ in 0..n {
+                    self.grid.pop();
+                    self.grid.insert(0, vec![blank; self.cols]);
+                }
+            }
             'm' => {
                 if p.is_empty() {
                     self.fg = self.theme.fg;
@@ -2073,16 +2129,22 @@ let bytes: Option<Vec<u8>> = if kbd_flags != 0 && csi_mod > 1 {
     None
 }.or_else(|| match event.logical_key {
 Key::Named(NamedKey::Enter) => Some(b"\r".to_vec()),
+Key::Named(NamedKey::Backspace) if alt => Some(b"\x1b\x7f".to_vec()),
 Key::Named(NamedKey::Backspace) if ctrl => Some(b"\x17".to_vec()),
 Key::Named(NamedKey::Backspace) => Some(b"\x7f".to_vec()),
 Key::Named(NamedKey::Tab) => Some(b"\t".to_vec()),
+Key::Named(NamedKey::Space) if alt => Some(b"\x1b ".to_vec()),
 Key::Named(NamedKey::Space) => Some(b" ".to_vec()),
 Key::Named(NamedKey::Escape) => Some(b"\x1b".to_vec()),
+Key::Named(NamedKey::ArrowUp) if alt => Some(b"\x1b[1;3A".to_vec()),
 Key::Named(NamedKey::ArrowUp) => Some(b"\x1b[A".to_vec()),
+Key::Named(NamedKey::ArrowDown) if alt => Some(b"\x1b[1;3B".to_vec()),
 Key::Named(NamedKey::ArrowDown) => Some(b"\x1b[B".to_vec()),
 Key::Named(NamedKey::ArrowRight) if ctrl => Some(b"\x1b[1;5C".to_vec()),
+Key::Named(NamedKey::ArrowRight) if alt => Some(b"\x1b[1;3C".to_vec()),
 Key::Named(NamedKey::ArrowRight) => Some(b"\x1b[C".to_vec()),
 Key::Named(NamedKey::ArrowLeft) if ctrl => Some(b"\x1b[1;5D".to_vec()),
+Key::Named(NamedKey::ArrowLeft) if alt => Some(b"\x1b[1;3D".to_vec()),
 Key::Named(NamedKey::ArrowLeft) => Some(b"\x1b[D".to_vec()),
 Key::Named(NamedKey::Home) => Some(b"\x1b[H".to_vec()),
 Key::Named(NamedKey::End) => Some(b"\x1b[F".to_vec()),
@@ -2105,6 +2167,11 @@ Key::Named(NamedKey::F12) => Some(b"\x1b[24~".to_vec()),
 Key::Character(ref s) if ctrl && !shift => {
 let b = s.as_bytes().first().copied().unwrap_or(0).to_ascii_lowercase();
 if (b'a'..=b'z').contains(&b) { Some(vec![b - b'a' + 1]) } else { None }
+}
+Key::Character(ref s) if alt && !ctrl => {
+let mut out = vec![0x1b];
+out.extend_from_slice(s.as_bytes());
+Some(out)
 }
 Key::Character(ref s) => Some(s.as_bytes().to_vec()),
 _ => None,
