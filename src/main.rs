@@ -582,6 +582,7 @@ impl Pane {
 }
 
 enum Node {
+    Empty,
     Leaf(Pane),
     Split {
         vertical: bool,
@@ -593,17 +594,21 @@ enum Node {
 impl Node {
     fn layout(&mut self, r: Rect, pad: usize, cw: usize, ch: usize) {
         match self {
+            Node::Empty => {}
             Node::Leaf(p) => {
                 p.rect = r;
                 let cols = (r.w.saturating_sub(pad * 2) / cw).max(2);
                 let rows = (r.h.saturating_sub(pad * 2) / ch).max(2);
-                p.state.lock().unwrap().resize(cols, rows);
-                let _ = p.master.resize(PtySize {
-                    rows: rows as u16,
-                    cols: cols as u16,
-                    pixel_width: 0,
-                    pixel_height: 0,
-                });
+                let mut st = p.state.lock().unwrap();
+                if st.cols != cols || st.rows != rows {
+                    st.resize(cols, rows);
+                    let _ = p.master.resize(PtySize {
+                        rows: rows as u16,
+                        cols: cols as u16,
+                        pixel_width: 0,
+                        pixel_height: 0,
+                    });
+                }
             }
             Node::Split { vertical, a, b } => {
                 let gap = 2;
@@ -624,13 +629,14 @@ impl Node {
 
     fn find_mut(&mut self, id: usize) -> Option<&mut Pane> {
         match self {Node::Leaf(p) if p.id == id => Some(p),
-Node::Leaf(_) => None,
+Node::Empty | Node::Leaf(_) => None,
 Node::Split { a, b, .. } => a.find_mut(id).or_else(|| b.find_mut(id)),
 }
 }
 fn collect_panes<'a>(&'a self, out: &mut Vec<&'a Pane>) {
 match self {
-Node::Leaf(p) => out.push(p),
+Node::Empty => {}
+            Node::Leaf(p) => out.push(p),
 Node::Split { a, b, .. } => {
 a.collect_panes(out);
 b.collect_panes(out);
@@ -647,10 +653,8 @@ proxy: &EventLoopProxy<(usize, bool)>,
 ) -> bool {
 if let Node::Leaf(p) = self {
 if p.id == target {
-let default_opts = LaunchOpts::default();
-let placeholder = Node::Leaf(Pane::spawn(new_id, 80, 24, theme, &default_opts, proxy.clone()));
-let old = std::mem::replace(self, placeholder);
-let second = Node::Leaf(Pane::spawn(new_id, 80, 24, theme, &default_opts, proxy.clone()));
+                let old = std::mem::replace(self, Node::Empty);
+                let second = Node::Leaf(Pane::spawn(new_id, 80, 24, theme, &LaunchOpts::default(), proxy.clone()));
 *self = Node::Split { vertical, a: Box::new(old), b: Box::new(second) };
 return true;
 }
@@ -664,7 +668,8 @@ false
 }
 fn first_id(&self) -> usize {
 match self {
-Node::Leaf(p) => p.id,
+Node::Empty => 0,
+            Node::Leaf(p) => p.id,
 Node::Split { a, .. } => a.first_id(),
 }
 }
@@ -672,7 +677,8 @@ Node::Split { a, .. } => a.first_id(),
 fn close_pane(node: Node, target: usize) -> (Option<Node>, bool) {
 match node {
 Node::Leaf(p) if p.id == target => (None, true),
-Node::Leaf(p) => (Some(Node::Leaf(p)), false),
+Node::Empty => (None, false),
+        Node::Leaf(p) => (Some(Node::Leaf(p)), false),
 Node::Split { vertical, a, b } => {
 let (na, done_a) = close_pane(*a, target);
 if done_a {
@@ -776,6 +782,7 @@ const MENU_ROW_H: usize = 26;
 
 struct App {
     opts: LaunchOpts,
+    created_at: Instant,
     root: Option<Node>,
     active_id: usize,
     next_id: usize,
@@ -817,6 +824,23 @@ impl App {
     }
 
     fn render(&mut self) {
+        if self.root.is_none() {
+            if let Some(win) = &self.window {
+                let sz = win.inner_size();
+                if sz.width > 0 && sz.height > 0 {
+                    if self.created_at.elapsed().as_millis() < 50 {
+                        win.request_redraw();
+                        return;
+                    }
+                    let pad2 = self.theme.padding * 2;
+                    let cols = ((sz.width as usize).saturating_sub(pad2) / self.cell_w).max(2);
+                    let rows = ((sz.height as usize).saturating_sub(pad2) / self.cell_h).max(2);
+                    let first = Pane::spawn(0, cols, rows, &self.theme, &self.opts, self.proxy.clone());
+                    self.root = Some(Node::Leaf(first));
+                    self.relayout();
+                }
+            }
+        }
         let (Some(win), Some(surf), Some(root)) = (&self.window, &mut self.surface, &self.root) else {
             return;
         };
@@ -1408,6 +1432,7 @@ let event_loop = EventLoop::<(usize, bool)>::with_user_event().build().unwrap();
 let proxy = event_loop.create_proxy();
 let mut app = App {
 opts,
+        created_at: Instant::now(),
         root: None,
 active_id: 0,
 next_id: 1,
