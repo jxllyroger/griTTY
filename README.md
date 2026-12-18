@@ -12,6 +12,19 @@ A lightweight, single-binary Rust terminal emulator built for X11 and Openbox.
 - **Font zoom & live config reload** (`Ctrl++` / `Ctrl+-` / `Ctrl+0`, `Ctrl+Shift+R` hot-reloads `~/.config/gritty/gritty.toml` and `~/.Xresources`)
 - **CLI compatibility** (`gritty -e <cmd>`, `gritty --working-directory <dir>`)
 
+## Browser-Style Tabs (v1.8.0+)
+
+griTTY includes a lightweight, toggleable browser-style tab bar that stays hidden by default to keep the terminal minimal until you need multiple workspaces. Each tab maintains its own independent binary split-pane layout, selection state, and title.
+
+- **Toggle Tab Bar:** Right-click anywhere in the terminal and choose **Toggle Tab Bar**, or press `Ctrl+Shift+T` to open a new tab and reveal the bar automatically.
+- **Tab Controls:** Click any tab pill to switch workspaces, click `+` to open a new tab, and click `×` or middle-click a tab to close it.
+- **Double-Click Rename:** Double-click any tab (or right-click and select **Rename Tab**) to edit its label inline with auto-highlighting (`Enter` to save and lock the name, `Escape` to cancel, or submit an empty name to restore automatic shell titles).
+- **Right-Click Pinning:** Right-click a tab and choose **Pin Tab** to dock it as a compact tab on the left side of the bar with close protection.
+- **Tab Shortcuts:**
+  - `Ctrl+Shift+T` — Open a new tab
+  - `Ctrl+Tab` / `Ctrl+Shift+Tab` — Cycle forward / backward through tabs
+  - `Ctrl+Shift+W` — Close the active pane (or close the tab if it is the last pane)
+
 ## Configuration (`~/.config/gritty/gritty.toml`)
 ```toml
 font_size = 16.0
