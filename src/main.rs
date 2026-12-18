@@ -88,6 +88,7 @@ struct RawConfig {
     font_size: Option<f32>,
     font_path: Option<String>,
     padding: Option<usize>,
+    scrollback_lines: Option<usize>,
     background: Option<String>,
     foreground: Option<String>,
     cursor: Option<String>,
@@ -100,6 +101,7 @@ struct Theme {
     base_font_size: f32,
     font_path: Option<String>,
     padding: usize,
+    scrollback_lines: usize,
     bg: u32,
     fg: u32,
     cursor: u32,
@@ -138,6 +140,7 @@ fn load_theme() -> Theme {
         base_font_size: 16.0,
         font_path: None,
         padding: 8,
+        scrollback_lines: 10_000,
         bg: *xres.get("background").unwrap_or(&DEFAULT_BG),
         fg: *xres.get("foreground").unwrap_or(&DEFAULT_FG),
         cursor: *xres.get("cursorcolor").unwrap_or(&DEFAULT_CURSOR),
@@ -182,6 +185,9 @@ fn load_theme() -> Theme {
             }
             if let Some(p) = raw.padding {
                 theme.padding = p.min(64);
+            }
+            if let Some(sb) = raw.scrollback_lines {
+                theme.scrollback_lines = sb;
             }
             if let Some(c) = raw.background.as_deref().and_then(parse_hex) {
                 theme.bg = c;
@@ -393,8 +399,11 @@ self.cy = self.cy.min(rows - 1);
 fn newline(&mut self) {
 if self.cy + 1 >= self.rows {
 let top = self.grid.remove(0);
-if self.alt_grid.is_none() {
-self.scrollback.push_back(top);
+if self.alt_grid.is_none() && self.theme.scrollback_lines > 0 {
+    if self.scrollback.len() >= self.theme.scrollback_lines {
+        self.scrollback.pop_front();
+    }
+    self.scrollback.push_back(top);
 }
 self.grid.push(vec![self.blank(); self.cols]);
 } else {
