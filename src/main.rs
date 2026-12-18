@@ -253,6 +253,7 @@ struct TermState {
     bg: u32,
     inverse: bool,
     bracketed_paste: bool,
+    cursor_visible: bool,
     title: Option<String>,
     theme: Theme,
 }
@@ -279,6 +280,7 @@ impl TermState {
             bg,
             inverse: false,
             bracketed_paste: false,
+            cursor_visible: true,
             title: None,
             theme,
         }
@@ -449,6 +451,14 @@ impl Perform for TermState {
         let blank = self.blank();
 
         if intermediates == [b'?'] {
+            if first == 25 {
+                match action {
+                    'h' => self.cursor_visible = true,
+                    'l' => self.cursor_visible = false,
+                    _ => {}
+                }
+                return;
+            }
             if first == 2004 {
                 match action {
                     'h' => self.bracketed_paste = true,
@@ -990,7 +1000,7 @@ impl App {
                 for col in 0..st.cols.min(line.len()) {
                     let cell = line[col];
                     let selected = active && is_sel(self.sel_start, self.sel_end, col, abs_row);
-                    let is_cursor = active && st.scroll_offset == 0 && row == st.cy && col == st.cx;
+                    let is_cursor = active && st.cursor_visible && st.scroll_offset == 0 && row == st.cy && col == st.cx;
                     let bg = if selected {
                         0x52525b
                     } else if is_cursor {
@@ -1421,6 +1431,7 @@ MouseScrollDelta::PixelDelta(p) => (p.y / 12.0) as isize,
 };
 if let Some(root) = &mut self.root {
 if let Some(p) = root.find_mut(self.active_id) {
+let is_alt = {
 let mut st = p.state.lock().unwrap();
 if st.alt_grid.is_none() {
 let max_sb = st.scrollback.len() as isize;
@@ -1431,6 +1442,17 @@ if self.selecting {
     let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
     self.sel_end = Some((c, st.visible_to_abs(r)));
 }
+false
+} else {
+true
+}
+};
+if is_alt && lines != 0 {
+let seq: &[u8] = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
+for _ in 0..lines.unsigned_abs().min(10) {
+let _ = p.writer.write_all(seq);
+}
+let _ = p.writer.flush();
 }
 }
 }
