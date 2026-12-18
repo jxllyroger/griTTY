@@ -281,6 +281,8 @@ struct TermState {
     cursor_style: CursorStyle,
     title: Option<String>,
     bell_until: Option<Instant>,
+    mouse_mode: u16,
+    mouse_sgr: bool,
     theme: Theme,
 }
 
@@ -309,6 +311,8 @@ impl TermState {
             cursor_visible: true,
             cursor_style,
             bell_until: None,
+            mouse_mode: 0,
+            mouse_sgr: false,
             title: None,
             theme,
         }
@@ -495,6 +499,22 @@ impl Perform for TermState {
                 match action {
                     'h' => self.cursor_visible = true,
                     'l' => self.cursor_visible = false,
+                    _ => {}
+                }
+                return;
+            }
+            if matches!(first, 1000 | 1002 | 1003) {
+                match action {
+                    'h' => self.mouse_mode = first,
+                    'l' if self.mouse_mode == first => self.mouse_mode = 0,
+                    _ => {}
+                }
+                return;
+            }
+            if first == 1006 {
+                match action {
+                    'h' => self.mouse_sgr = true,
+                    'l' => self.mouse_sgr = false,
                     _ => {}
                 }
                 return;
@@ -811,6 +831,13 @@ None => (na, true),
 }
 }
 }
+fn send_sgr_mouse(p: &mut Pane, btn: u8, col: usize, row: usize, pressed: bool) {
+    let suffix = if pressed { 'M' } else { 'm' };
+    let seq = format!("\x1b[<{};{};{}{}", btn, col + 1, row + 1, suffix);
+    let _ = p.writer.write_all(seq.as_bytes());
+    let _ = p.writer.flush();
+}
+
 fn paste_to_pane(p: &mut Pane, data: &[u8]) {
     if data.is_empty() {
         return;
@@ -1604,6 +1631,29 @@ if self.mods.state().control_key() {
         return;
     }
 }
+if !self.mods.state().shift_key() {
+    let (px, py) = self.cursor_px;
+    if let Some(root) = &mut self.root {
+        let mut panes = Vec::new();
+        root.collect_panes(&mut panes);
+        if let Some(hit_id) = panes.iter().find(|p| px >= p.rect.x && px < p.rect.x + p.rect.w && py >= p.rect.y && py < p.rect.y + p.rect.h).map(|p| p.id) {
+            self.active_id = hit_id;
+            if let Some(p) = root.find_mut(hit_id) {
+                let (mm, c, r) = {
+                    let st = p.state.lock().unwrap();
+                    let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
+                    let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
+                    (st.mouse_mode, c, r)
+                };
+                if mm != 0 {
+                    send_sgr_mouse(p, 0, c, r, true);
+                    if let Some(w) = &self.window { w.request_redraw(); }
+                    return;
+                }
+            }
+        }
+    }
+}
 let (px, py) = self.cursor_px;
 if let Some(root) = &self.root {
 let mut panes = Vec::new();
@@ -1660,6 +1710,23 @@ w.request_redraw();
 }
 }
 (MouseButton::Left, ElementState::Released) => {
+if !self.selecting && !self.mods.state().shift_key() {
+    let (px, py) = self.cursor_px;
+    if let Some(root) = &mut self.root {
+        if let Some(p) = root.find_mut(self.active_id) {
+            let (mm, c, r) = {
+                let st = p.state.lock().unwrap();
+                let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
+                let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
+                (st.mouse_mode, c, r)
+            };
+            if mm != 0 {
+                send_sgr_mouse(p, 0, c, r, false);
+                return;
+            }
+        }
+    }
+}
 self.selecting = false;
 self.is_selecting.store(false, Ordering::Relaxed);
 self.scrollbar_drag = false;
@@ -1706,7 +1773,19 @@ false
 true
 }
 };
-if is_alt && lines != 0 {
+let (mm, mc, mr) = {
+let st = p.state.lock().unwrap();
+let (px, py) = self.cursor_px;
+let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
+let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
+(st.mouse_mode, c, r)
+};
+if mm != 0 && lines != 0 {
+let btn = if lines > 0 { 64 } else { 65 };
+for _ in 0..lines.unsigned_abs().min(10) {
+send_sgr_mouse(p, btn, mc, mr, true);
+}
+} else if is_alt && lines != 0 {
 let seq: &[u8] = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
 for _ in 0..lines.unsigned_abs().min(10) {
 let _ = p.writer.write_all(seq);
