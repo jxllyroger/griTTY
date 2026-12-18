@@ -1063,13 +1063,6 @@ WindowEvent::ModifiersChanged(m) => self.mods = m,
 WindowEvent::Resized(sz) => {
 if (sz.width, sz.height) == self.last_win_size { return; }
 self.last_win_size = (sz.width, sz.height);
-if self.root.is_none() && sz.width > 0 && sz.height > 0 {
-    let pad2 = self.theme.padding * 2;
-    let cols = ((sz.width as usize).saturating_sub(pad2) / self.cell_w).max(2);
-    let rows = ((sz.height as usize).saturating_sub(pad2) / self.cell_h).max(2);
-    let first = Pane::spawn(0, cols, rows, &self.theme, &self.opts, self.proxy.clone());
-    self.root = Some(Node::Leaf(first));
-}
 self.relayout();
 if let Some(w) = &self.window {
 w.request_redraw();
