@@ -10,9 +10,9 @@ use std::{
     path::PathBuf,
     process::{Command, Stdio},
     rc::Rc,
-    sync::{Arc, Mutex},
+    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
     thread,
-    time::Instant,
+    time::{Duration, Instant},
 };
 use vte::{Params, Parser, Perform};
 use winit::{
@@ -276,6 +276,21 @@ impl TermState {
         }
     }
 
+    fn visible_to_abs(&self, vis_row: usize) -> usize {
+        let sb = if self.alt_grid.is_some() { 0 } else { self.scrollback.len() };
+        (sb + vis_row).saturating_sub(self.scroll_offset)
+    }
+
+    fn abs_line(&self, abs_row: usize) -> Option<&Vec<Cell>> {
+        if self.alt_grid.is_some() {
+            self.grid.get(abs_row)
+        } else if abs_row < self.scrollback.len() {
+            self.scrollback.get(abs_row)
+        } else {
+            self.grid.get(abs_row - self.scrollback.len())
+        }
+    }
+
     fn visible_line(&self, r: usize) -> Option<&Vec<Cell>> {
         if self.alt_grid.is_some() || self.scroll_offset == 0 {
             self.grid.get(r)
@@ -339,9 +354,10 @@ impl TermState {
 
     fn extract_selection(&self, a: (usize, usize), b: (usize, usize)) -> String {
         let (start, end) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
+        let max_row = if self.alt_grid.is_some() { self.rows } else { self.scrollback.len() + self.rows };
         let mut lines = Vec::new();
-        for r in start.1..=end.1.min(self.rows - 1) {
-            let Some(line) = self.visible_line(r) else { continue };
+        for r in start.1..=end.1.min(max_row.saturating_sub(1)) {
+            let Some(line) = self.abs_line(r) else { continue };
             let c0 = if r == start.1 { start.0 } else { 0 };
 
 
@@ -823,7 +839,9 @@ struct App {
     cell_h: usize,
     mods: Modifiers,
     cursor_px: (usize, usize),
+    cursor_y_signed: isize,
     selecting: bool,
+    is_selecting: Arc<AtomicBool>,
     scrollbar_drag: bool,
     sel_start: Option<(usize, usize)>,
     sel_end: Option<(usize, usize)>,
@@ -930,9 +948,10 @@ impl App {
 
             for row in 0..st.rows {
                 let Some(line) = st.visible_line(row) else { continue };
+                let abs_row = st.visible_to_abs(row);
                 for col in 0..st.cols.min(line.len()) {
                     let cell = line[col];
-                    let selected = active && is_sel(self.sel_start, self.sel_end, col, row);
+                    let selected = active && is_sel(self.sel_start, self.sel_end, col, abs_row);
                     let is_cursor = active && st.scroll_offset == 0 && row == st.cy && col == st.cx;
                     let bg = if selected {
                         0x52525b
@@ -1075,6 +1094,39 @@ self.relayout();
 }
 }
 fn user_event(&mut self, event_loop: &ActiveEventLoop, (id, exited): (usize, bool)) {
+if id == usize::MAX {
+    if self.selecting {
+        let (px, py) = self.cursor_px;
+        if let Some(root) = &mut self.root {
+            if let Some(p) = root.find_mut(self.active_id) {
+                let sy = self.cursor_y_signed;
+                let zone = (self.theme.padding + self.cell_h * 2) as isize;
+                let top_zone = p.rect.y as isize + zone;
+                let bot_zone = (p.rect.y + p.rect.h) as isize - zone;
+                if sy < top_zone || sy >= bot_zone {
+                    let mut st = p.state.lock().unwrap();
+                    if st.alt_grid.is_none() && !st.scrollback.is_empty() {
+                        let prev = st.scroll_offset;
+                        let dist = if sy < top_zone { (top_zone - sy) as usize } else { (sy - bot_zone) as usize };
+                        let step = (1 + dist / (self.cell_h * 3)).min(5);
+                        if sy < top_zone {
+                            st.scroll_offset = (st.scroll_offset + step).min(st.scrollback.len());
+                        } else {
+                            st.scroll_offset = st.scroll_offset.saturating_sub(step);
+                        }
+                        if st.scroll_offset != prev {
+                            let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
+                            let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
+                            self.sel_end = Some((c, st.visible_to_abs(r)));
+                            if let Some(w) = &self.window { w.request_redraw(); }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return;
+}
 if exited {
 if let Some(root) = self.root.take() {
 let (next_root, _) = close_pane(root, id);
@@ -1112,6 +1164,7 @@ w.request_redraw();
 WindowEvent::CursorMoved { position, .. } => {
 let (px, py) = (position.x.max(0.0) as usize, position.y.max(0.0) as usize);
 self.cursor_px = (px, py);
+self.cursor_y_signed = position.y as isize;
 let mut new_hover = None;
 if let Some(root) = &self.root {
     let mut panes = Vec::new();
@@ -1173,7 +1226,7 @@ if let Some(p) = root.find_mut(self.active_id) {
 let st = p.state.lock().unwrap();
 let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
 let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
-self.sel_end = Some((c, r));
+self.sel_end = Some((c, st.visible_to_abs(r)));
 }
 }
 if let Some(w) = &self.window {
@@ -1273,19 +1326,24 @@ _ => 1,
 self.last_click = Some((now, c, r, count));
 if count == 2 {
 if let Some((a, b)) = st.word_bounds(c, r) {
+let a = (a.0, st.visible_to_abs(a.1));
+let b = (b.0, st.visible_to_abs(b.1));
 self.sel_start = Some(a);
 self.sel_end = Some(b);
 set_xclip("primary", &st.extract_selection(a, b));
 }
 } else if count == 3 {
-let (a, b) = ((0, r), (st.cols - 1, r));
+let abs_r = st.visible_to_abs(r);
+let (a, b) = ((0, abs_r), (st.cols - 1, abs_r));
 self.sel_start = Some(a);
 self.sel_end = Some(b);
 set_xclip("primary", &st.extract_selection(a, b));
 } else {
 self.selecting = true;
-self.sel_start = Some((c, r));
-self.sel_end = Some((c, r));
+self.is_selecting.store(true, Ordering::Relaxed);
+let abs_pos = (c, st.visible_to_abs(r));
+self.sel_start = Some(abs_pos);
+self.sel_end = Some((c, st.visible_to_abs(r)));
 }
 break;
 }
@@ -1297,6 +1355,7 @@ w.request_redraw();
 }
 (MouseButton::Left, ElementState::Released) => {
 self.selecting = false;
+self.is_selecting.store(false, Ordering::Relaxed);
 self.scrollbar_drag = false;
 if let (Some(a), Some(b), Some(root)) = (self.sel_start, self.sel_end, &mut self.root) {
 if a != b {
@@ -1331,6 +1390,12 @@ let mut st = p.state.lock().unwrap();
 if st.alt_grid.is_none() {
 let max_sb = st.scrollback.len() as isize;
 st.scroll_offset = (st.scroll_offset as isize + lines).clamp(0, max_sb) as usize;
+if self.selecting {
+    let (px, py) = self.cursor_px;
+    let c = (px.saturating_sub(p.rect.x + self.theme.padding) / self.cell_w).min(st.cols - 1);
+    let r = (py.saturating_sub(p.rect.y + self.theme.padding) / self.cell_h).min(st.rows - 1);
+    self.sel_end = Some((c, st.visible_to_abs(r)));
+}
 }
 }
 }
@@ -1494,6 +1559,15 @@ let cell_w = metrics.advance_width.ceil() as usize;
 let cell_h = (theme.font_size * 1.25).ceil() as usize;
 let event_loop = EventLoop::<(usize, bool)>::with_user_event().build().unwrap();
 let proxy = event_loop.create_proxy();
+let is_selecting = Arc::new(AtomicBool::new(false));
+let sel_flag = is_selecting.clone();
+let tick_proxy = proxy.clone();
+thread::spawn(move || loop {
+    thread::sleep(Duration::from_millis(16));
+    if sel_flag.load(Ordering::Relaxed) {
+        let _ = tick_proxy.send_event((usize::MAX, false));
+    }
+});
 let mut app = App {
 opts,
         created_at: Instant::now(),
@@ -1509,7 +1583,9 @@ cell_w,
 cell_h,
 mods: Modifiers::default(),
 cursor_px: (0, 0),
+        cursor_y_signed: 0,
 selecting: false,
+        is_selecting,
 scrollbar_drag: false,
 sel_start: None,
 sel_end: None,
