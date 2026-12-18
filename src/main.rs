@@ -1179,6 +1179,7 @@ struct TabMenu {
 struct TabRename {
     tab_idx: usize,
     buf: String,
+    selected: bool,
 }
 
 const TAB_BAR_H: usize = 28;
@@ -1699,6 +1700,14 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rast
                 let right_pad = if is_pin || is_renaming { 8 } else { 24 };
                 let max_chars = (tx1.saturating_sub(tx0 + right_pad) / 8).max(1);
                 let lbl: String = if is_renaming { raw_text.chars().rev().take(max_chars).collect::<Vec<_>>().into_iter().rev().collect() } else { raw_text.chars().take(max_chars).collect() };
+                if let Some(r) = self.tab_rename.as_ref().filter(|r| r.tab_idx == i && r.selected && !r.buf.is_empty()) {
+                    let sel_w = (r.buf.chars().count() * 8).min(tx1.saturating_sub(tx0 + 10));
+                    for py in 6..(TAB_BAR_H - 4).min(h) {
+                        for px in (tx0 + 6)..(tx0 + 6 + sel_w).min(tx1 - 2) {
+                            buf[py * w + px] = 0x2563eb;
+                        }
+                    }
+                }
                 let mut cx = tx0 + 7;
                 for ch in lbl.chars() {
                     if ch != ' ' {
@@ -2134,7 +2143,7 @@ if let Some(tm) = self.tab_menu.take() {
             1 => {
                 if let Some(title) = self.tabs.get(tm.tab_idx).map(|t| t.title.clone()) {
                     self.switch_tab(tm.tab_idx);
-                    self.tab_rename = Some(TabRename { tab_idx: tm.tab_idx, buf: title });
+                    self.tab_rename = Some(TabRename { tab_idx: tm.tab_idx, buf: title, selected: true });
                 }
             }
             2 => { self.close_tab(tm.tab_idx, event_loop); }
@@ -2155,7 +2164,7 @@ if self.show_tabs && self.cursor_px.1 < TAB_BAR_H && self.menu.is_none() {
         self.switch_tab(ti);
         if is_dbl {
             if let Some(t) = self.tabs.get(ti) {
-                self.tab_rename = Some(TabRename { tab_idx: ti, buf: t.title.clone() });
+                self.tab_rename = Some(TabRename { tab_idx: ti, buf: t.title.clone(), selected: true });
             }
         } else {
             self.tab_rename = None;
@@ -2441,15 +2450,26 @@ if let Some(mut ren) = self.tab_rename.take() {
                 }
             }
         }
-        Key::Named(NamedKey::Backspace) => {
-            if ctrl { ren.buf.clear(); } else { ren.buf.pop(); }
+        Key::Named(NamedKey::Backspace | NamedKey::Delete) => {
+            if ctrl || ren.selected { ren.buf.clear(); } else { ren.buf.pop(); }
+            ren.selected = false;
+            self.tab_rename = Some(ren);
+        }
+        Key::Named(NamedKey::ArrowLeft | NamedKey::ArrowRight | NamedKey::Home | NamedKey::End) => {
+            ren.selected = false;
             self.tab_rename = Some(ren);
         }
         Key::Named(NamedKey::Space) => {
+            if ren.selected { ren.buf.clear(); ren.selected = false; }
             ren.buf.push(' ');
             self.tab_rename = Some(ren);
         }
+        Key::Character(txt) if ctrl && txt.eq_ignore_ascii_case("a") => {
+            ren.selected = true;
+            self.tab_rename = Some(ren);
+        }
         Key::Character(txt) if !ctrl => {
+            if ren.selected { ren.buf.clear(); ren.selected = false; }
             ren.buf.push_str(txt.as_str());
             self.tab_rename = Some(ren);
         }
