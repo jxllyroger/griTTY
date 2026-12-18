@@ -1163,8 +1163,22 @@ struct Tab {
     root: Node,
     active_id: usize,
     title: String,
+    custom_title: Option<String>,
+    pinned: bool,
     sel_start: Option<(usize, usize)>,
     sel_end: Option<(usize, usize)>,
+}
+
+struct TabMenu {
+    tab_idx: usize,
+    x: usize,
+    y: usize,
+    hover: Option<usize>,
+}
+
+struct TabRename {
+    tab_idx: usize,
+    buf: String,
 }
 
 const TAB_BAR_H: usize = 28;
@@ -1196,6 +1210,9 @@ struct App {
     tab_hover: Option<usize>,
     tab_close_hover: Option<usize>,
     plus_hover: bool,
+    tab_menu: Option<TabMenu>,
+    tab_rename: Option<TabRename>,
+    last_tab_click: Option<(Instant, usize)>,
     next_id: usize,
     proxy: EventLoopProxy<(usize, bool)>,
     fonts: Vec<Font>,
@@ -1235,6 +1252,47 @@ impl App {
     fn active_pane_id(&self) -> usize { self.tabs.get(self.active_tab).map(|t| t.active_id).unwrap_or(0) }
     fn set_active_pane_id(&mut self, id: usize) { if let Some(t) = self.tabs.get_mut(self.active_tab) { t.active_id = id; } }
 
+    fn tab_rects(tabs: &[Tab], win_w: usize) -> Vec<(usize, usize, bool)> {
+        let avail_w = win_w.saturating_sub(36);
+        let pin_w = 54usize;
+        let pinned_cnt = tabs.iter().filter(|t| t.pinned).count();
+        let unpinned_cnt = tabs.len().saturating_sub(pinned_cnt);
+        let used_pin_w = pinned_cnt * (pin_w + 2);
+        let rem_w = avail_w.saturating_sub(used_pin_w);
+        let norm_w = if unpinned_cnt > 0 { (rem_w / unpinned_cnt).clamp(90, 210) } else { 140 };
+        let mut out = Vec::with_capacity(tabs.len());
+        let mut x = 4usize;
+        for t in tabs {
+            let w = if t.pinned { pin_w } else { norm_w };
+            let x1 = (x + w).min(avail_w);
+            out.push((x, x1, t.pinned));
+            x = x1 + 2;
+        }
+        out
+    }
+
+    fn toggle_pin_tab(&mut self, idx: usize) {
+        if idx >= self.tabs.len() { return; }
+        let cur_active_ptr = self.tabs.as_ptr();
+        let was_active = idx == self.active_tab;
+        self.tabs[idx].pinned = !self.tabs[idx].pinned;
+        let tab = self.tabs.remove(idx);
+        let insert_at = if tab.pinned {
+            self.tabs.iter().position(|t| !t.pinned).unwrap_or(self.tabs.len())
+        } else {
+            self.tabs.len()
+        };
+        self.tabs.insert(insert_at, tab);
+        if was_active {
+            self.active_tab = insert_at;
+        } else if idx < self.active_tab && insert_at >= self.active_tab {
+            self.active_tab = self.active_tab.saturating_sub(1);
+        } else if idx > self.active_tab && insert_at <= self.active_tab {
+            self.active_tab += 1;
+        }
+        let _ = cur_active_ptr;
+    }
+
     fn new_tab(&mut self) {
         let Some(win) = &self.window else { return };
         let sz = win.inner_size();
@@ -1246,7 +1304,7 @@ impl App {
         let id = self.next_id;
         self.next_id += 1;
         let pane = Pane::spawn(id, cols, rows, &self.theme, &LaunchOpts::default(), self.proxy.clone());
-        self.tabs.push(Tab { root: Node::Leaf(pane), active_id: id, title: "griTTY".into(), sel_start: None, sel_end: None });
+        self.tabs.push(Tab { root: Node::Leaf(pane), active_id: id, title: "griTTY".into(), custom_title: None, pinned: false, sel_start: None, sel_end: None });
         self.active_tab = self.tabs.len() - 1;
         self.sel_start = None;
         self.sel_end = None;
@@ -1420,7 +1478,7 @@ fn rasterize_glyph(fonts: &[Font], ch: char, size: f32) -> (Metrics, Vec<u8>) {
                     let cols = ((sz.width as usize).saturating_sub(pad2) / self.cell_w).max(2);
                     let rows = ((sz.height as usize).saturating_sub(pad2) / self.cell_h).max(2);
                     let first = Pane::spawn(0, cols, rows, &self.theme, &self.opts, self.proxy.clone());
-                    self.tabs.push(Tab { root: Node::Leaf(first), active_id: 0, title: "griTTY".into(), sel_start: None, sel_end: None });
+                    self.tabs.push(Tab { root: Node::Leaf(first), active_id: 0, title: "griTTY".into(), custom_title: None, pinned: false, sel_start: None, sel_end: None });
                     self.relayout();
                 }
             }
@@ -1617,28 +1675,31 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rast
             }
         }
 
-        if let Some(t) = new_tab_title { self.tabs[self.active_tab].title = t; }
+        if let Some(t) = new_tab_title { if self.tabs[self.active_tab].custom_title.is_none() { self.tabs[self.active_tab].title = t; } }
         if self.show_tabs {
             for py in 0..TAB_BAR_H.min(h) {
                 for px in 0..w { buf[py * w + px] = if py + 1 == TAB_BAR_H { 0x3f3f46 } else { 0x18181b }; }
             }
-            let n_tabs = self.tabs.len().max(1);
+            let rects = Self::tab_rects(&self.tabs, w);
             let avail_w = w.saturating_sub(36);
-            let tab_w = (avail_w / n_tabs).clamp(90, 210);
-            for (i, tab) in self.tabs.iter().enumerate() {
-                let tx0 = 4 + i * (tab_w + 2);
-                if tx0 + 20 >= avail_w { break; }
-                let tx1 = (tx0 + tab_w).min(avail_w);
+            for (i, ((tx0, tx1, is_pin), tab)) in rects.iter().zip(self.tabs.iter()).enumerate() {
+                let (tx0, tx1, is_pin) = (*tx0, *tx1, *is_pin);
+                if tx0 + 16 >= avail_w { break; }
                 let is_act = i == self.active_tab;
-                let fill = if is_act { self.theme.bg } else if self.tab_hover == Some(i) { 0x27272a } else { 0x1e2028 };
+                let is_renaming = self.tab_rename.as_ref().map(|r| r.tab_idx == i).unwrap_or(false);
+                let fill = if is_renaming { 0x27272a } else if is_act { self.theme.bg } else if self.tab_hover == Some(i) { 0x27272a } else { 0x1e2028 };
+                let top_accent = if is_pin { 0xf59e0b } else { 0x60a5fa };
                 for py in 3..TAB_BAR_H.min(h) {
                     for px in tx0..tx1 {
-                        let bdr = px == tx0 || px + 1 == tx1 || py == 3;
-                        buf[py * w + px] = if bdr { 0x3f3f46 } else if is_act && py <= 4 { 0x60a5fa } else { fill };
+                        let bdr = px == tx0 || px + 1 == tx1 || py == 3 || (is_renaming && py + 2 == TAB_BAR_H);
+                        buf[py * w + px] = if is_renaming && bdr { 0x60a5fa } else if bdr { 0x3f3f46 } else if (is_act || is_pin) && py <= 4 { top_accent } else { fill };
                     }
                 }
-                let lbl: String = tab.title.chars().take(tx1.saturating_sub(tx0 + 28) / 8).collect();
-                let mut cx = tx0 + 8;
+                let raw_text = if let Some(r) = self.tab_rename.as_ref().filter(|r| r.tab_idx == i) { format!("{}|", r.buf) } else { tab.title.clone() };
+                let right_pad = if is_pin || is_renaming { 8 } else { 24 };
+                let max_chars = (tx1.saturating_sub(tx0 + right_pad) / 8).max(1);
+                let lbl: String = if is_renaming { raw_text.chars().rev().take(max_chars).collect::<Vec<_>>().into_iter().rev().collect() } else { raw_text.chars().take(max_chars).collect() };
+                let mut cx = tx0 + 7;
                 for ch in lbl.chars() {
                     if ch != ' ' {
                         let (met, bmp) = Self::rasterize_glyph(&self.fonts, ch, 12.5);
@@ -1648,27 +1709,29 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rast
                                 let a = bmp[by_i * met.width + bx_i] as u32;
                                 if a > 0 && gx + bx_i as i32 >= 0 && gy + by_i as i32 >= 0 {
                                     let idx = (gy as usize + by_i) * w + (gx as usize + bx_i);
-                                    if idx < buf.len() { buf[idx] = blend(buf[idx], if is_act { 0xffffff } else { 0xa1a1aa }, a); }
+                                    if idx < buf.len() { buf[idx] = blend(buf[idx], if is_act || is_renaming { 0xffffff } else { 0xa1a1aa }, a); }
                                 }
                             }
                         }
                     }
                     cx += 8;
                 }
-                let close_col = if self.tab_close_hover == Some(i) { 0xf87171 } else { 0x9ca3af };
-                let (met, bmp) = Self::rasterize_glyph(&self.fonts, 'x', 12.0);
-                let (gx, gy) = (tx1.saturating_sub(18) as i32 + met.xmin, 19 - met.height as i32 - met.ymin);
-                for by_i in 0..met.height {
-                    for bx_i in 0..met.width {
-                        let a = bmp[by_i * met.width + bx_i] as u32;
-                        if a > 0 && gx + bx_i as i32 >= 0 && gy + by_i as i32 >= 0 {
-                            let idx = (gy as usize + by_i) * w + (gx as usize + bx_i);
-                            if idx < buf.len() { buf[idx] = blend(buf[idx], close_col, a); }
+                if !is_pin && !is_renaming {
+                    let close_col = if self.tab_close_hover == Some(i) { 0xf87171 } else { 0x9ca3af };
+                    let (met, bmp) = Self::rasterize_glyph(&self.fonts, 'x', 12.0);
+                    let (gx, gy) = (tx1.saturating_sub(18) as i32 + met.xmin, 19 - met.height as i32 - met.ymin);
+                    for by_i in 0..met.height {
+                        for bx_i in 0..met.width {
+                            let a = bmp[by_i * met.width + bx_i] as u32;
+                            if a > 0 && gx + bx_i as i32 >= 0 && gy + by_i as i32 >= 0 {
+                                let idx = (gy as usize + by_i) * w + (gx as usize + bx_i);
+                                if idx < buf.len() { buf[idx] = blend(buf[idx], close_col, a); }
+                            }
                         }
                     }
                 }
             }
-            let plus_x = (4 + self.tabs.len() * (tab_w + 2)).min(w.saturating_sub(30));
+            let plus_x = rects.last().map(|(_, x1, _)| *x1 + 4).unwrap_or(4).min(w.saturating_sub(30));
             if self.plus_hover {
                 for py in 4..(TAB_BAR_H - 3).min(h) { for px in plus_x..(plus_x + 24).min(w) { buf[py * w + px] = 0x3f3f46; } }
             }
@@ -1681,6 +1744,43 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rast
                         let idx = (gy as usize + by_i) * w + (gx as usize + bx_i);
                         if idx < buf.len() { buf[idx] = blend(buf[idx], 0xe5e7eb, a); }
                     }
+                }
+            }
+        }
+
+        if let Some(tm) = &self.tab_menu {
+            let is_pinned = self.tabs.get(tm.tab_idx).map(|t| t.pinned).unwrap_or(false);
+            let items = [if is_pinned { "Unpin Tab" } else { "Pin Tab" }, "Rename Tab", "Close Tab"];
+            let (mw, mh) = (130usize, items.len() * 24 + 6);
+            let mx = tm.x.min(w.saturating_sub(mw + 2));
+            let my = tm.y.min(h.saturating_sub(mh + 2));
+            for dy in 0..mh {
+                for dx in 0..mw {
+                    let bdr = dx == 0 || dx + 1 == mw || dy == 0 || dy + 1 == mh;
+                    buf[(my + dy) * w + (mx + dx)] = if bdr { 0x71717a } else { 0x18181b };
+                }
+            }
+            for (idx, label) in items.iter().enumerate() {
+                let ry = my + 3 + idx * 24;
+                if tm.hover == Some(idx) {
+                    for dy in 0..24 { for dx in 2..(mw - 2) { buf[(ry + dy) * w + (mx + dx)] = 0x3f3f46; } }
+                }
+                let mut cx = mx + 10;
+                for ch in label.chars() {
+                    if ch != ' ' {
+                        let (met, bmp) = Self::rasterize_glyph(&self.fonts, ch, 13.0);
+                        let (gx, gy) = (cx as i32 + met.xmin, ry as i32 + 17 - met.height as i32 - met.ymin);
+                        for by_i in 0..met.height {
+                            for bx_i in 0..met.width {
+                                let a = bmp[by_i * met.width + bx_i] as u32;
+                                if a > 0 && gx + bx_i as i32 >= 0 && gy + by_i as i32 >= 0 {
+                                    let idx = (gy as usize + by_i) * w + (gx as usize + bx_i);
+                                    if idx < buf.len() { buf[idx] = blend(buf[idx], 0xffffff, a); }
+                                }
+                            }
+                        }
+                    }
+                    cx += 8;
                 }
             }
         }
@@ -1913,21 +2013,33 @@ if self.show_tabs {
     if py < TAB_BAR_H {
         if let Some(win) = &self.window {
             let w = win.inner_size().width as usize;
-            let avail_w = w.saturating_sub(36);
-            let tab_w = (avail_w / self.tabs.len().max(1)).clamp(90, 210);
-            for i in 0..self.tabs.len() {
-                let (tx0, tx1) = (4 + i * (tab_w + 2), (4 + i * (tab_w + 2) + tab_w).min(avail_w));
-                if px >= tx0 && px < tx1 {
+            let rects = Self::tab_rects(&self.tabs, w);
+            for (i, (tx0, tx1, is_pin)) in rects.iter().enumerate() {
+                if px >= *tx0 && px < *tx1 {
                     self.tab_hover = Some(i);
-                    if px >= tx1.saturating_sub(22) { self.tab_close_hover = Some(i); }
+                    if !*is_pin && px >= tx1.saturating_sub(22) { self.tab_close_hover = Some(i); }
                     break;
                 }
             }
-            let plus_x = (4 + self.tabs.len() * (tab_w + 2)).min(w.saturating_sub(30));
+            let plus_x = rects.last().map(|(_, x1, _)| *x1 + 4).unwrap_or(4).min(w.saturating_sub(30));
             if px >= plus_x && px < plus_x + 26 { self.plus_hover = true; }
         }
     }
     if old != (self.tab_hover, self.tab_close_hover, self.plus_hover) { if let Some(w) = &self.window { w.request_redraw(); } }
+}
+if let (Some(tm), Some(win)) = (&mut self.tab_menu, &self.window) {
+    let sz = win.inner_size();
+    let (mw, mh) = (130usize, 3 * 24 + 6);
+    let mx = tm.x.min((sz.width as usize).saturating_sub(mw + 2));
+    let my = tm.y.min((sz.height as usize).saturating_sub(mh + 2));
+    let old = tm.hover;
+    if px >= mx && px < mx + mw && py >= my + 3 && py < my + 3 + 3 * 24 {
+        tm.hover = Some((py - (my + 3)) / 24);
+    } else {
+        tm.hover = None;
+    }
+    if old != tm.hover { win.request_redraw(); }
+    return;
 }
 self.cursor_y_signed = position.y as isize;
 let mut new_hover = None;
@@ -2001,17 +2113,61 @@ w.request_redraw();
 WindowEvent::MouseInput { state, button, .. } => match (button, state) {
 (MouseButton::Right, ElementState::Pressed) => {
 let (px, py) = self.cursor_px;
-self.menu = Some(CtxMenu { x: px, y: py, hover: None });
+self.menu = None;
+self.tab_menu = None;
+if self.show_tabs && py < TAB_BAR_H {
+    if let Some(ti) = self.tab_hover {
+        self.tab_menu = Some(TabMenu { tab_idx: ti, x: px, y: py, hover: None });
+    } else {
+        self.menu = Some(CtxMenu { x: px, y: py, hover: None });
+    }
+} else {
+    self.menu = Some(CtxMenu { x: px, y: py, hover: None });
+}
 if let Some(w) = &self.window { w.request_redraw(); }
 }
 (MouseButton::Left, ElementState::Pressed) => {
-if self.show_tabs && self.cursor_px.1 < TAB_BAR_H && self.menu.is_none() {
-    if let Some(ci) = self.tab_close_hover { self.close_tab(ci, event_loop); }
-    else if let Some(ti) = self.tab_hover { self.switch_tab(ti); }
-    else if self.plus_hover { self.new_tab(); }
+if let Some(tm) = self.tab_menu.take() {
+    if let Some(idx) = tm.hover {
+        match idx {
+            0 => { self.toggle_pin_tab(tm.tab_idx); }
+            1 => {
+                if let Some(title) = self.tabs.get(tm.tab_idx).map(|t| t.title.clone()) {
+                    self.switch_tab(tm.tab_idx);
+                    self.tab_rename = Some(TabRename { tab_idx: tm.tab_idx, buf: title });
+                }
+            }
+            2 => { self.close_tab(tm.tab_idx, event_loop); }
+            _ => {}
+        }
+    }
     if let Some(w) = &self.window { w.request_redraw(); }
     return;
 }
+if self.show_tabs && self.cursor_px.1 < TAB_BAR_H && self.menu.is_none() {
+    if let Some(ci) = self.tab_close_hover {
+        self.tab_rename = None;
+        self.close_tab(ci, event_loop);
+    } else if let Some(ti) = self.tab_hover {
+        let now = Instant::now();
+        let is_dbl = matches!(self.last_tab_click, Some((t, li)) if li == ti && now.duration_since(t).as_millis() < 400);
+        self.last_tab_click = Some((now, ti));
+        self.switch_tab(ti);
+        if is_dbl {
+            if let Some(t) = self.tabs.get(ti) {
+                self.tab_rename = Some(TabRename { tab_idx: ti, buf: t.title.clone() });
+            }
+        } else {
+            self.tab_rename = None;
+        }
+    } else if self.plus_hover {
+        self.tab_rename = None;
+        self.new_tab();
+    }
+    if let Some(w) = &self.window { w.request_redraw(); }
+    return;
+}
+self.tab_rename = None;
 if let Some(m) = self.menu.take() {
 if let Some(idx) = m.hover {
 match idx {
@@ -2204,7 +2360,12 @@ set_xclip("primary", &txt);
 }
 (MouseButton::Middle, ElementState::Pressed) => {
 if self.show_tabs && self.cursor_px.1 < TAB_BAR_H {
-    if let Some(ti) = self.tab_hover { self.close_tab(ti, event_loop); if let Some(w) = &self.window { w.request_redraw(); } }
+    if let Some(ti) = self.tab_hover {
+        if !self.tabs.get(ti).map(|t| t.pinned).unwrap_or(false) {
+            self.close_tab(ti, event_loop);
+            if let Some(w) = &self.window { w.request_redraw(); }
+        }
+    }
     return;
 }
 if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "primary"]).output() {
@@ -2265,6 +2426,40 @@ w.request_redraw();
 WindowEvent::KeyboardInput { event, .. } if event.state == ElementState::Pressed => {
 let ctrl = self.mods.state().control_key();
 let shift = self.mods.state().shift_key();
+if let Some(mut ren) = self.tab_rename.take() {
+    match &event.logical_key {
+        Key::Named(NamedKey::Escape) => {}
+        Key::Named(NamedKey::Enter) => {
+            if let Some(t) = self.tabs.get_mut(ren.tab_idx) {
+                let trimmed = ren.buf.trim().to_string();
+                if trimmed.is_empty() {
+                    t.custom_title = None;
+                    t.title = "griTTY".into();
+                } else {
+                    t.custom_title = Some(trimmed.clone());
+                    t.title = trimmed;
+                }
+            }
+        }
+        Key::Named(NamedKey::Backspace) => {
+            if ctrl { ren.buf.clear(); } else { ren.buf.pop(); }
+            self.tab_rename = Some(ren);
+        }
+        Key::Named(NamedKey::Space) => {
+            ren.buf.push(' ');
+            self.tab_rename = Some(ren);
+        }
+        Key::Character(txt) if !ctrl => {
+            ren.buf.push_str(txt.as_str());
+            self.tab_rename = Some(ren);
+        }
+        _ => {
+            self.tab_rename = Some(ren);
+        }
+    }
+    if let Some(w) = &self.window { w.request_redraw(); }
+    return;
+}
 if ctrl {
 if let Key::Character(ref s) = event.logical_key {
 match s.as_str() {
@@ -2584,6 +2779,9 @@ opts,
         tab_hover: None,
         tab_close_hover: None,
         plus_hover: false,
+        tab_menu: None,
+        tab_rename: None,
+        last_tab_click: None,
         next_id: 1,
 proxy,
 fonts,
