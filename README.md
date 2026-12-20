@@ -3,7 +3,7 @@
 A lightweight, single-binary Rust terminal emulator built for X11 and Openbox.
 
 ## Features
-- **Pane splitting** (`Ctrl+Shift+E` vertical, `Ctrl+Shift+O` horizontal, `Ctrl+Shift+W` close, `Ctrl+Shift+Arrows` focus, auto-closes on shell `exit`)
+- **Pane splitting & resizing** (`Ctrl+Shift+E` vertical, `Ctrl+Shift+O` horizontal, `Ctrl+Shift+W` close, `Ctrl+Shift+Arrows` focus, `Ctrl+Alt+Arrows` resize, independent per-pane selections, auto-closes on shell `exit`)
 - **Scrollback & search** (configurable history cap, draggable scrollbar, `Shift+PgUp`/`PgDn`/`Home`/`End`, `Ctrl+Shift+F` live scrollback search, and smooth edge auto-scroll during selection)
 - **X11 selection & clipboard** (highlight-to-copy + middle-click primary paste, double/triple-click selection, `Ctrl+Shift+C`/`V`, `Ctrl+Insert`/`Shift+Insert`, and bracketed paste mode)
 - **Modern terminal protocols** (SGR mouse reporting for `htop`/`nvim`/`tmux` with `Shift+Click` selection bypass, `OSC 133` prompt jumping via `Ctrl+Shift+PgUp`/`PgDn`, `CSI u` enhanced keyboard protocol, `DECSTBM` scroll regions, and window focus reporting)
