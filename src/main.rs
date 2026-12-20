@@ -921,7 +921,6 @@ impl Pane {
         thread::spawn(move || {
             let mut parser = Parser::new();
             let mut buf = [0u8; 8192];
-            let mut last_notify = Instant::now() - Duration::from_millis(20);
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
@@ -932,10 +931,7 @@ impl Pane {
                         parser.advance(&mut *st, b);
                     }
                 }
-                if last_notify.elapsed() >= Duration::from_millis(12) {
-                    last_notify = Instant::now();
-                    let _ = proxy.send_event((id, false));
-                }
+                let _ = proxy.send_event((id, false));
             }
             let _ = proxy.send_event((id, true));
         });
@@ -1126,17 +1122,24 @@ fn set_xclip(selection: &str, text: &str) {
     if text.is_empty() {
         return;
     }
+    static CLIP_TX: std::sync::OnceLock<SyncSender<(LinuxClipboardKind, String)>> = std::sync::OnceLock::new();
+    let tx = CLIP_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::sync_channel::<(LinuxClipboardKind, String)>(8);
+        thread::spawn(move || {
+            if let Ok(mut cb) = Clipboard::new() {
+                while let Ok((kind, val)) = rx.recv() {
+                    let _ = cb.set().clipboard(kind).text(val);
+                }
+            }
+        });
+        tx
+    });
     let kind = if selection == "primary" {
         LinuxClipboardKind::Primary
     } else {
         LinuxClipboardKind::Clipboard
     };
-    let owned = text.to_string();
-    thread::spawn(move || {
-        if let Ok(mut cb) = Clipboard::new() {
-            let _ = cb.set().clipboard(kind).text(owned);
-        }
-    });
+    let _ = tx.try_send((kind, text.to_string()));
 }
 
 fn get_xclip(selection: &str) -> Option<Vec<u8>> {
