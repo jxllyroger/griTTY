@@ -11,7 +11,7 @@ use std::{
     path::PathBuf,
     process::Command,
     rc::Rc,
-    sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
+    sync::{atomic::{AtomicBool, Ordering}, mpsc::{self, SyncSender}, Arc, Mutex},
     thread,
     time::{Duration, Instant},
 };
@@ -866,9 +866,19 @@ struct Rect {
 struct Pane {
     id: usize,
     state: Arc<Mutex<TermState>>,
-    writer: Box<dyn Write + Send>,
+    tx: SyncSender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
     rect: Rect,
+    sel_start: Option<(usize, usize)>,
+    sel_end: Option<(usize, usize)>,
+}
+
+impl Pane {
+    fn write_bytes(&self, data: &[u8]) {
+        if !data.is_empty() {
+            let _ = self.tx.try_send(data.to_vec());
+        }
+    }
 }
 
 impl Pane {
@@ -897,11 +907,21 @@ impl Pane {
         let state = Arc::new(Mutex::new(TermState::new(cols, rows, theme.clone())));
         let st_bg = state.clone();
         let mut reader = pair.master.try_clone_reader().unwrap();
-        let writer = pair.master.take_writer().unwrap();
+        let mut writer = pair.master.take_writer().unwrap();
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(256);
+
+        thread::spawn(move || {
+            while let Ok(chunk) = rx.recv() {
+                if writer.write_all(&chunk).is_err() || writer.flush().is_err() {
+                    break;
+                }
+            }
+        });
 
         thread::spawn(move || {
             let mut parser = Parser::new();
-            let mut buf = [0u8; 4096];
+            let mut buf = [0u8; 8192];
+            let mut last_notify = Instant::now() - Duration::from_millis(20);
             while let Ok(n) = reader.read(&mut buf) {
                 if n == 0 {
                     break;
@@ -912,7 +932,10 @@ impl Pane {
                         parser.advance(&mut *st, b);
                     }
                 }
-                let _ = proxy.send_event((id, false));
+                if last_notify.elapsed() >= Duration::from_millis(12) {
+                    last_notify = Instant::now();
+                    let _ = proxy.send_event((id, false));
+                }
             }
             let _ = proxy.send_event((id, true));
         });
@@ -920,9 +943,11 @@ impl Pane {
         Self {
             id,
             state,
-            writer,
+            tx,
             master: pair.master,
             rect: Rect { x: 0, y: 0, w: 800, h: 500 },
+            sel_start: None,
+            sel_end: None,
         }
     }
 }
@@ -932,6 +957,7 @@ enum Node {
     Leaf(Pane),
     Split {
         vertical: bool,
+        ratio: f32,
         a: Box<Node>,
         b: Box<Node>,
     },
@@ -956,16 +982,18 @@ impl Node {
                     });
                 }
             }
-            Node::Split { vertical, a, b } => {
+            Node::Split { vertical, ratio, a, b } => {
                 let gap = 2;
                 if *vertical {
-                    let w1 = r.w.saturating_sub(gap) / 2;
-                    let w2 = r.w.saturating_sub(gap + w1);
+                    let avail = r.w.saturating_sub(gap);
+                    let w1 = ((avail as f32 * *ratio).round() as usize).clamp(20, avail.saturating_sub(20).max(20));
+                    let w2 = avail.saturating_sub(w1);
                     a.layout(Rect { x: r.x, y: r.y, w: w1, h: r.h }, pad, cw, ch);
                     b.layout(Rect { x: r.x + w1 + gap, y: r.y, w: w2, h: r.h }, pad, cw, ch);
                 } else {
-                    let h1 = r.h.saturating_sub(gap) / 2;
-                    let h2 = r.h.saturating_sub(gap + h1);
+                    let avail = r.h.saturating_sub(gap);
+                    let h1 = ((avail as f32 * *ratio).round() as usize).clamp(20, avail.saturating_sub(20).max(20));
+                    let h2 = avail.saturating_sub(h1);
                     a.layout(Rect { x: r.x, y: r.y, w: r.w, h: h1 }, pad, cw, ch);
                     b.layout(Rect { x: r.x, y: r.y + h1 + gap, w: r.w, h: h2 }, pad, cw, ch);
                 }
@@ -1001,7 +1029,7 @@ if let Node::Leaf(p) = self {
 if p.id == target {
                 let old = std::mem::replace(self, Node::Empty);
                 let second = Node::Leaf(Pane::spawn(new_id, 80, 24, theme, &LaunchOpts::default(), proxy.clone()));
-*self = Node::Split { vertical, a: Box::new(old), b: Box::new(second) };
+*self = Node::Split { vertical, ratio: 0.5, a: Box::new(old), b: Box::new(second) };
 return true;
 }
 return false;
@@ -1020,35 +1048,58 @@ Node::Split { a, .. } => a.first_id(),
 }
 }
 }
+impl Node {
+    fn contains(&self, id: usize) -> bool {
+        match self {
+            Node::Leaf(p) => p.id == id,
+            Node::Split { a, b, .. } => a.contains(id) || b.contains(id),
+            Node::Empty => false,
+        }
+    }
+
+    fn resize_split(&mut self, target: usize, vertical: bool, delta: f32) -> bool {
+        if let Node::Split { vertical: v, ratio, a, b } = self {
+            if a.resize_split(target, vertical, delta) || b.resize_split(target, vertical, delta) {
+                return true;
+            }
+            if *v == vertical && (a.contains(target) || b.contains(target)) {
+                let sign = if a.contains(target) { 1.0 } else { -1.0 };
+                *ratio = (*ratio + delta * sign).clamp(0.15, 0.85);
+                return true;
+            }
+        }
+        false
+    }
+}
+
 fn close_pane(node: Node, target: usize) -> (Option<Node>, bool) {
 match node {
 Node::Leaf(p) if p.id == target => (None, true),
 Node::Empty => (None, false),
         Node::Leaf(p) => (Some(Node::Leaf(p)), false),
-Node::Split { vertical, a, b } => {
+Node::Split { vertical, ratio, a, b } => {
 let (na, done_a) = close_pane(*a, target);
 if done_a {
 return match na {
-Some(left) => (Some(Node::Split { vertical, a: Box::new(left), b }), true),
+Some(left) => (Some(Node::Split { vertical, ratio, a: Box::new(left), b }), true),
 None => (Some(*b), true),
 };
 }
 let (nb, done_b) = close_pane(*b, target);
 if done_b {
 return match nb {
-Some(right) => (Some(Node::Split { vertical, a: na.map(Box::new).unwrap(), b: Box::new(right) }), true),
+Some(right) => (Some(Node::Split { vertical, ratio, a: na.map(Box::new).unwrap(), b: Box::new(right) }), true),
 None => (na, true),
 };
 }
-(Some(Node::Split { vertical, a: Box::new(na.unwrap()), b: Box::new(nb.unwrap()) }), false)
+(Some(Node::Split { vertical, ratio, a: Box::new(na.unwrap()), b: Box::new(nb.unwrap()) }), false)
 }
 }
 }
 fn send_sgr_mouse(p: &mut Pane, btn: u8, col: usize, row: usize, pressed: bool) {
     let suffix = if pressed { 'M' } else { 'm' };
     let seq = format!("\x1b[<{};{};{}{}", btn, col + 1, row + 1, suffix);
-    let _ = p.writer.write_all(seq.as_bytes());
-    let _ = p.writer.flush();
+    p.write_bytes(seq.as_bytes());
 }
 
 fn paste_to_pane(p: &mut Pane, data: &[u8]) {
@@ -1060,14 +1111,15 @@ fn paste_to_pane(p: &mut Pane, data: &[u8]) {
         st.scroll_offset = 0;
         st.bracketed_paste
     };
+    let mut out = Vec::with_capacity(data.len() + 12);
     if bp {
-        let _ = p.writer.write_all(b"\x1b[200~");
+        out.extend_from_slice(b"\x1b[200~");
     }
-    let _ = p.writer.write_all(data);
+    out.extend_from_slice(data);
     if bp {
-        let _ = p.writer.write_all(b"\x1b[201~");
+        out.extend_from_slice(b"\x1b[201~");
     }
-    let _ = p.writer.flush();
+    p.write_bytes(&out);
 }
 
 fn set_xclip(selection: &str, text: &str) {
@@ -1267,7 +1319,19 @@ impl App {
     fn active_root(&self) -> Option<&Node> { self.tabs.get(self.active_tab).map(|t| &t.root) }
     fn active_root_mut(&mut self) -> Option<&mut Node> { self.tabs.get_mut(self.active_tab).map(|t| &mut t.root) }
     fn active_pane_id(&self) -> usize { self.tabs.get(self.active_tab).map(|t| t.active_id).unwrap_or(0) }
-    fn set_active_pane_id(&mut self, id: usize) { if let Some(t) = self.tabs.get_mut(self.active_tab) { t.active_id = id; } }
+    fn set_active_pane_id(&mut self, id: usize) {
+        if let Some(t) = self.tabs.get_mut(self.active_tab) {
+            if let Some(old_p) = t.root.find_mut(t.active_id) {
+                old_p.sel_start = self.sel_start;
+                old_p.sel_end = self.sel_end;
+            }
+            t.active_id = id;
+            if let Some(new_p) = t.root.find_mut(id) {
+                self.sel_start = new_p.sel_start;
+                self.sel_end = new_p.sel_end;
+            }
+        }
+    }
 
     fn tab_rects(tabs: &[Tab], win_w: usize) -> Vec<(usize, usize, bool)> {
         let avail_w = win_w.saturating_sub(36);
@@ -1730,7 +1794,7 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rast
                 let mut cx = tx0 + 7;
                 for ch in lbl.chars() {
                     if ch != ' ' {
-                        let (met, bmp) = Self::rasterize_glyph(&self.fonts, ch, 12.5);
+                        let (met, bmp) = self.glyph_cache.entry((ch, 12.5f32.to_bits())).or_insert_with(|| Self::rasterize_glyph(&self.fonts, ch, 12.5));
                         let (gx, gy) = (cx as i32 + met.xmin, 20 - met.height as i32 - met.ymin);
                         for by_i in 0..met.height {
                             for bx_i in 0..met.width {
@@ -1746,7 +1810,7 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rast
                 }
                 if !is_pin && !is_renaming {
                     let close_col = if self.tab_close_hover == Some(i) { 0xf87171 } else { 0x9ca3af };
-                    let (met, bmp) = Self::rasterize_glyph(&self.fonts, 'x', 12.0);
+                    let (met, bmp) = self.glyph_cache.entry(('x', 12.0f32.to_bits())).or_insert_with(|| Self::rasterize_glyph(&self.fonts, 'x', 12.0));
                     let (gx, gy) = (tx1.saturating_sub(18) as i32 + met.xmin, 19 - met.height as i32 - met.ymin);
                     for by_i in 0..met.height {
                         for bx_i in 0..met.width {
@@ -1763,7 +1827,7 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rast
             if self.plus_hover {
                 for py in 4..(TAB_BAR_H - 3).min(h) { for px in plus_x..(plus_x + 24).min(w) { buf[py * w + px] = 0x3f3f46; } }
             }
-            let (met, bmp) = Self::rasterize_glyph(&self.fonts, '+', 15.0);
+            let (met, bmp) = self.glyph_cache.entry(('+', 15.0f32.to_bits())).or_insert_with(|| Self::rasterize_glyph(&self.fonts, '+', 15.0));
             let (gx, gy) = ((plus_x + 7) as i32 + met.xmin, 20 - met.height as i32 - met.ymin);
             for by_i in 0..met.height {
                 for bx_i in 0..met.width {
@@ -1796,7 +1860,7 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rast
                 let mut cx = mx + 10;
                 for ch in label.chars() {
                     if ch != ' ' {
-                        let (met, bmp) = Self::rasterize_glyph(&self.fonts, ch, 13.0);
+                        let (met, bmp) = self.glyph_cache.entry((ch, 13.0f32.to_bits())).or_insert_with(|| Self::rasterize_glyph(&self.fonts, ch, 13.0));
                         let (gx, gy) = (cx as i32 + met.xmin, ry as i32 + 17 - met.height as i32 - met.ymin);
                         for by_i in 0..met.height {
                             for bx_i in 0..met.width {
@@ -1829,7 +1893,7 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rast
                 else { format!("{}/{}", s.current + 1, s.matches.len()) };
             let mut sx = bx + bar_w - 10 - status.len() * 7;
             for ch in status.chars() {
-                let (met, bmp) = Self::rasterize_glyph(&self.fonts, ch, 12.0);
+                let (met, bmp) = self.glyph_cache.entry((ch, 12.0f32.to_bits())).or_insert_with(|| Self::rasterize_glyph(&self.fonts, ch, 12.0));
                 let gx = sx as i32 + met.xmin;
                 let gy = by as i32 + 20 - met.height as i32 - met.ymin;
                 for by_i in 0..met.height {
@@ -1849,7 +1913,7 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rast
             let mut cx = bx + 10;
             for ch in vis.chars() {
                 if ch != ' ' {
-                    let (met, bmp) = Self::rasterize_glyph(&self.fonts, ch, 13.5);
+                    let (met, bmp) = self.glyph_cache.entry((ch, 13.5f32.to_bits())).or_insert_with(|| Self::rasterize_glyph(&self.fonts, ch, 13.5));
                     let gx = cx as i32 + met.xmin;
                     let gy = by as i32 + 20 - met.height as i32 - met.ymin;
                     for by_i in 0..met.height {
@@ -1887,7 +1951,7 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rast
                 }
                 let mut cx = mx + 10;
                 for ch in label.chars() {
-                    if ch != ' ' {let (met, bmp) = Self::rasterize_glyph(&self.fonts, ch, 13.5);
+                    if ch != ' ' {let (met, bmp) = self.glyph_cache.entry((ch, 13.5f32.to_bits())).or_insert_with(|| Self::rasterize_glyph(&self.fonts, ch, 13.5));
 let gx = cx as i32 + met.xmin;
 let gy = ry as i32 + 18 - met.height as i32 - met.ymin;
 for by in 0..met.height {
@@ -1904,7 +1968,7 @@ cx += 8;
 }
 let mut sx = mx + MENU_W - 10 - shortcut.len() * 7;
 for ch in shortcut.chars() {
-let (met, bmp) = Self::rasterize_glyph(&self.fonts, ch, 11.5);
+let (met, bmp) = self.glyph_cache.entry((ch, 11.5f32.to_bits())).or_insert_with(|| Self::rasterize_glyph(&self.fonts, ch, 11.5));
 let gx = sx as i32 + met.xmin;
 let gy = ry as i32 + 17 - met.height as i32 - met.ymin;
 for by in 0..met.height {
@@ -2018,8 +2082,7 @@ WindowEvent::Focused(focused) => {
     self.with_active_pane(|p| {
         if p.state.lock().unwrap().focus_events {
             let seq: &[u8] = if focused { b"\x1b[I" } else { b"\x1b[O" };
-            let _ = p.writer.write_all(seq);
-            let _ = p.writer.flush();
+            p.write_bytes(seq);
         }
     });
 }
@@ -2431,9 +2494,8 @@ send_sgr_mouse(p, btn, mc, mr, true);
 } else if is_alt && lines != 0 {
 let seq: &[u8] = if lines > 0 { b"\x1b[A" } else { b"\x1b[B" };
 for _ in 0..lines.unsigned_abs().min(10) {
-let _ = p.writer.write_all(seq);
+p.write_bytes(seq);
 }
-let _ = p.writer.flush();
 }
 });
 if let Some(ep) = new_end { self.sel_end = Some(ep); }
@@ -2644,6 +2706,25 @@ if self.search.is_some() {
     if let Some(w) = &self.window { w.request_redraw(); }
     return;
 }
+if ctrl && self.mods.state().alt_key() && !shift {
+    let resize_args = match event.logical_key {
+        Key::Named(NamedKey::ArrowLeft) => Some((true, -0.05)),
+        Key::Named(NamedKey::ArrowRight) => Some((true, 0.05)),
+        Key::Named(NamedKey::ArrowUp) => Some((false, -0.05)),
+        Key::Named(NamedKey::ArrowDown) => Some((false, 0.05)),
+        _ => None,
+    };
+    if let Some((vert, delta)) = resize_args {
+        let aid = self.active_pane_id();
+        if let Some(root) = self.active_root_mut() {
+            if root.resize_split(aid, vert, delta) {
+                self.relayout();
+                if let Some(w) = &self.window { w.request_redraw(); }
+            }
+        }
+        return;
+    }
+}
 if ctrl && !shift && event.logical_key == Key::Named(NamedKey::Insert) {
     if let (Some(a), Some(b)) = (self.sel_start, self.sel_end) {
         if a != b {
@@ -2773,8 +2854,7 @@ self.sel_start = None;
 self.sel_end = None;
 self.with_active_pane(|p| {
 p.state.lock().unwrap().scroll_offset = 0;
-let _ = p.writer.write_all(&b);
-let _ = p.writer.flush();
+p.write_bytes(&b);
 });
 }
 }
