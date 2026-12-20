@@ -1082,7 +1082,7 @@ fn set_xclip(selection: &str, text: &str) {
     let owned = text.to_string();
     thread::spawn(move || {
         if let Ok(mut cb) = Clipboard::new() {
-            let _ = cb.set().clipboard(kind).wait().text(owned);
+            let _ = cb.set().clipboard(kind).text(owned);
         }
     });
 }
@@ -1290,7 +1290,6 @@ impl App {
 
     fn toggle_pin_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() { return; }
-        let cur_active_ptr = self.tabs.as_ptr();
         let was_active = idx == self.active_tab;
         self.tabs[idx].pinned = !self.tabs[idx].pinned;
         let tab = self.tabs.remove(idx);
@@ -1307,7 +1306,6 @@ impl App {
         } else if idx > self.active_tab && insert_at <= self.active_tab {
             self.active_tab += 1;
         }
-        let _ = cur_active_ptr;
     }
 
     fn new_tab(&mut self) {
@@ -1330,6 +1328,9 @@ impl App {
 
     fn close_tab(&mut self, idx: usize, event_loop: &ActiveEventLoop) {
         if idx >= self.tabs.len() { return; }
+        self.selecting = false;
+        self.is_selecting.store(false, Ordering::Relaxed);
+        self.tab_rename = None;
         self.tabs.remove(idx);
         if self.tabs.is_empty() { event_loop.exit(); return; }
         if self.active_tab >= self.tabs.len() { self.active_tab = self.tabs.len() - 1; }
@@ -1340,6 +1341,8 @@ impl App {
 
     fn switch_tab(&mut self, idx: usize) {
         if idx >= self.tabs.len() || idx == self.active_tab { return; }
+        self.selecting = false;
+        self.is_selecting.store(false, Ordering::Relaxed);
         if let Some(cur) = self.tabs.get_mut(self.active_tab) { cur.sel_start = self.sel_start; cur.sel_end = self.sel_end; }
         self.active_tab = idx;
         self.sel_start = self.tabs[idx].sel_start;
@@ -1353,7 +1356,7 @@ impl App {
         let Some(q) = self.search.as_ref().map(|s| s.query.to_lowercase()) else { return };
         if let Some(s) = &mut self.search { s.matches.clear(); s.current = 0; }
         if q.is_empty() { return; }
-        let Some(_root) = self.active_root() else { return };
+        if self.active_root().is_none() { return; }
         let mut panes = Vec::new();
         self.tabs[self.active_tab].root.collect_panes(&mut panes);
         let Some(p) = panes.into_iter().find(|p| p.id == aid) else { return };
@@ -1410,7 +1413,7 @@ impl App {
         search.current = (search.current as isize + delta).rem_euclid(len) as usize;
         let tgt = search.matches[search.current].0;
         let aid = self.active_pane_id();
-        let Some(_root) = self.active_root() else { return };
+        if self.active_root().is_none() { return; }
         let mut panes = Vec::new();
         self.tabs[self.active_tab].root.collect_panes(&mut panes);
         if let Some(p) = panes.into_iter().find(|p| p.id == aid) {
@@ -1447,9 +1450,9 @@ fn rasterize_glyph(fonts: &[Font], ch: char, size: f32) -> (Metrics, Vec<u8>) {
         self.glyph_cache.clear();
         self.theme = new_theme.clone();
         self.set_zoom(self.theme.font_size);
-        if let Some(root) = self.active_root() {
+        for tab in &self.tabs {
             let mut panes = Vec::new();
-            root.collect_panes(&mut panes);
+            tab.root.collect_panes(&mut panes);
             for p in panes {
                 let mut st = p.state.lock().unwrap();
                 let old_fg = st.theme.fg;
@@ -1679,7 +1682,7 @@ let (metrics, bitmap) = self.glyph_cache.entry(key).or_insert_with(|| Self::rast
                         }
                     }
                     if let Some((uid, u0, u1, _)) = &self.hovered_url {
-                        if *uid == p.id && row == self.cursor_px.1.saturating_sub(r.y + pad) / self.cell_h && col >= *u0 && col <= *u1 {
+                        if *uid == p.id && self.cursor_px.1 >= r.y + pad && row == (self.cursor_px.1 - (r.y + pad)) / self.cell_h && col >= *u0 && col <= *u1 {
                             let uy = (py0 + self.cell_h.saturating_sub(2)).min(r.y + r.h - 1).min(h - 1);
                             for dx in 0..self.cell_w {
                                 if px0 + dx < (r.x + r.w).min(w) {
@@ -2242,7 +2245,7 @@ if let Some(tab) = self.tabs.get_mut(self.active_tab) {
     let old_root = std::mem::replace(&mut tab.root, Node::Empty);
     let (next_root, _) = close_pane(old_root, tab.active_id);
     match next_root {
-        Some(nr) => { tab.active_id = nr.first_id(); tab.root = nr; self.relayout(); }
+        Some(nr) => { tab.active_id = nr.first_id(); tab.root = nr; self.sel_start = None; self.sel_end = None; self.relayout(); }
         None => { self.close_tab(self.active_tab, event_loop); }
     }
 }
@@ -2285,16 +2288,6 @@ if !self.mods.state().shift_key() {
     if sgr_redraw {
         if let Some(w) = &self.window { w.request_redraw(); }
         return;
-    }
-let (px, py) = self.cursor_px;
-if let Some(tab) = self.tabs.get_mut(self.active_tab) {
-let mut panes = Vec::new();
-tab.root.collect_panes(&mut panes);
-for p in panes {
-if px >= p.rect.x && px < p.rect.x + p.rect.w && py >= p.rect.y && py < p.rect.y + p.rect.h {
-tab.active_id = p.id;
-            }
-        }
     }
 }
 let (px, py) = self.cursor_px;
@@ -2542,7 +2535,7 @@ if let Some(tab) = self.tabs.get_mut(self.active_tab) {
     let old_root = std::mem::replace(&mut tab.root, Node::Empty);
     let (next_root, _) = close_pane(old_root, tab.active_id);
     match next_root {
-        Some(nr) => { tab.active_id = nr.first_id(); tab.root = nr; self.relayout(); if let Some(w) = &self.window { w.request_redraw(); } }
+        Some(nr) => { tab.active_id = nr.first_id(); tab.root = nr; self.sel_start = None; self.sel_end = None; self.relayout(); if let Some(w) = &self.window { w.request_redraw(); } }
         None => { self.close_tab(self.active_tab, event_loop); if let Some(w) = &self.window { w.request_redraw(); } }
     }
 }
@@ -2774,6 +2767,8 @@ Key::Character(ref s) => Some(s.as_bytes().to_vec()),
 _ => None,
 });
 if let Some(b) = bytes {
+self.selecting = false;
+self.is_selecting.store(false, Ordering::Relaxed);
 self.sel_start = None;
 self.sel_end = None;
 self.with_active_pane(|p| {
