@@ -1,3 +1,4 @@
+use arboard::{Clipboard, GetExtLinux, LinuxClipboardKind, SetExtLinux};
 use fontdue::{Font, FontSettings, Metrics};
 use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
 use serde::Deserialize;
@@ -8,7 +9,7 @@ use std::{
     io::{Read, Write},
     num::NonZeroU32,
     path::PathBuf,
-    process::{Command, Stdio},
+    process::Command,
     rc::Rc,
     sync::{atomic::{AtomicBool, Ordering}, Arc, Mutex},
     thread,
@@ -1073,15 +1074,27 @@ fn set_xclip(selection: &str, text: &str) {
     if text.is_empty() {
         return;
     }
-    let child = Command::new("xclip")
-        .args(["-i", "-selection", selection])
-        .stdin(Stdio::piped())
-        .spawn();
-    if let Ok(mut ch) = child {
-        if let Some(mut stdin) = ch.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
+    let kind = if selection == "primary" {
+        LinuxClipboardKind::Primary
+    } else {
+        LinuxClipboardKind::Clipboard
+    };
+    let owned = text.to_string();
+    thread::spawn(move || {
+        if let Ok(mut cb) = Clipboard::new() {
+            let _ = cb.set().clipboard(kind).wait().text(owned);
         }
-    }
+    });
+}
+
+fn get_xclip(selection: &str) -> Option<Vec<u8>> {
+    let kind = if selection == "primary" {
+        LinuxClipboardKind::Primary
+    } else {
+        LinuxClipboardKind::Clipboard
+    };
+    let mut cb = Clipboard::new().ok()?;
+    cb.get().clipboard(kind).text().ok().map(|s| s.into_bytes())
 }
 
 fn load_fonts(custom: Option<&str>) -> Vec<Font> {
@@ -1101,7 +1114,10 @@ fn load_fonts(custom: Option<&str>) -> Vec<Font> {
         }
     }
     if fonts.is_empty() {
-        panic!("No monospace .ttf font found");
+        const EMBEDDED_FONT: &[u8] = include_bytes!("../assets/fallback.ttf");
+        if let Ok(font) = Font::from_bytes(EMBEDDED_FONT, FontSettings::default()) {
+            fonts.push(font);
+        }
     }
     let fallbacks = [
         "/usr/share/fonts/truetype/noto/NotoSansSymbols2-Regular.ttf",
@@ -2193,11 +2209,11 @@ set_xclip("clipboard", &txt);
 }
 }
 3 => {
-if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "clipboard"]).output() {
+if let Some(data) = get_xclip("clipboard") {
 let aid = self.active_pane_id();
 if let Some(root) = self.active_root_mut() {
 if let Some(p) = root.find_mut(aid) {
-paste_to_pane(p, &o.stdout);
+paste_to_pane(p, &data);
 }
 }
 }
@@ -2239,7 +2255,7 @@ return;
 }
 if self.mods.state().control_key() {
     if let Some((_, _, _, ref url)) = self.hovered_url {
-        let _ = Command::new("xdg-open").arg(url).spawn();
+        let _ = open::that_detached(url);
         return;
     }
 }
@@ -2377,9 +2393,9 @@ if self.show_tabs && self.cursor_px.1 < TAB_BAR_H {
     }
     return;
 }
-if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "primary"]).output() {
+if let Some(data) = get_xclip("primary") {
 self.with_active_pane(|p| {
-paste_to_pane(p, &o.stdout);
+paste_to_pane(p, &data);
 });
 }
 }
@@ -2533,9 +2549,9 @@ if let Some(tab) = self.tabs.get_mut(self.active_tab) {
 return;
 }
 "v" => {
-if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "clipboard"]).output() {
+if let Some(data) = get_xclip("clipboard") {
 self.with_active_pane(|p| {
-paste_to_pane(p, &o.stdout);
+paste_to_pane(p, &data);
 });
 }
 return;
@@ -2647,9 +2663,9 @@ if ctrl && !shift && event.logical_key == Key::Named(NamedKey::Insert) {
     return;
 }
 if shift && !ctrl && event.logical_key == Key::Named(NamedKey::Insert) {
-    if let Ok(o) = Command::new("xclip").args(["-o", "-selection", "clipboard"]).output() {
+    if let Some(data) = get_xclip("clipboard") {
         self.with_active_pane(|p| {
-            paste_to_pane(p, &o.stdout);
+            paste_to_pane(p, &data);
         });
     }
     return;

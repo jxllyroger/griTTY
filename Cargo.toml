@@ -1,6 +1,6 @@
 [package]
 name = "gritty"
-version = "1.9.1"
+version = "1.10.0"
 edition = "2021"
 description = "Lightweight, zero-bloat Rust terminal emulator for X11/Openbox"
 license = "MIT"
@@ -13,6 +13,8 @@ softbuffer = "0.4"
 winit = "0.30"
 serde = { version = "1.0", features = ["derive"] }
 toml = "0.8"
+open = "5"
+arboard = { version = "3.4", features = ["wayland-data-control"] }
 
 [profile.release]
 strip = true
