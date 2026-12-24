@@ -38,7 +38,7 @@ cursor_style = "block" # block | bar | underline
 
 ## Quick Install
 ```bash
-git clone https://github.com
-cd griTTY
+git clone https://github.com/jxllyroger/gritty.git
+cd gritty
 ./install.sh
 ```

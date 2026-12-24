@@ -1,6 +1,6 @@
 use arboard::{Clipboard, GetExtLinux, LinuxClipboardKind, SetExtLinux};
 use fontdue::{Font, FontSettings, Metrics};
-use portable_pty::{native_pty_system, CommandBuilder, MasterPty, PtySize};
+use portable_pty::{native_pty_system, Child, CommandBuilder, MasterPty, PtySize};
 use serde::Deserialize;
 use softbuffer::{Context, Surface};
 use std::{
@@ -277,9 +277,13 @@ fn char_width(ch: char) -> usize {
         0x1100..=0x115F
             | 0x231A..=0x231B
             | 0x2329..=0x232A
-            | 0x23E9..=0x23FA
+            | 0x23E9..=0x23EC | 0x23F0 | 0x23F3
             | 0x25FD..=0x25FE
-            | 0x2600..=0x27BF
+            | 0x2614..=0x2615 | 0x2648..=0x2653 | 0x267F | 0x2693 | 0x26A1
+            | 0x26AA..=0x26AB | 0x26BD..=0x26BE | 0x26C4..=0x26C5 | 0x26CE | 0x26D4
+            | 0x26EA | 0x26F2..=0x26F3 | 0x26F5 | 0x26FA | 0x26FD | 0x2705
+            | 0x270A..=0x270B | 0x2728 | 0x274C | 0x274E | 0x2753..=0x2755 | 0x2757
+            | 0x2795..=0x2797 | 0x27B0 | 0x27BF
             | 0x2934..=0x2935
             | 0x2B05..=0x2B07
             | 0x2B1B..=0x2B1C
@@ -324,6 +328,9 @@ struct TermState {
     attrs: u8,
     focus_events: bool,
     bracketed_paste: bool,
+    app_cursor: bool,
+    main_cursor: (usize, usize),
+    reply: Vec<u8>,
     cursor_visible: bool,
     cursor_style: CursorStyle,
     title: Option<String>,
@@ -365,6 +372,9 @@ impl TermState {
             attrs: 0,
             focus_events: false,
             bracketed_paste: false,
+    app_cursor: false,
+    main_cursor: (0, 0),
+    reply: Vec::new(),
             cursor_visible: true,
             cursor_style,
             bell_until: None,
@@ -430,30 +440,30 @@ impl TermState {
         if col >= line.len() {
             return None;
         }
-        let text: String = line.iter().map(|c| c.ch).collect();
-        let mut idx = 0;
-        while let Some(pos) = text[idx..].find("http") {
-            let start = idx + pos;
-            let rest = &text[start..];
-            if rest.starts_with("http://") || rest.starts_with("https://") {
-                let len = rest
-                    .chars()
-                    .take_while(|c| !c.is_whitespace() && !"\"\'<>()[]{}".contains(*c))
-                    .count();
-                let end = start + len.saturating_sub(1);
-                if col >= start && col <= end {
-                    let url: String = line[start..=end].iter().map(|c| c.ch).collect();
-                    return Some((start, end, url));
-                }
-                idx = start + len.max(1);
-            } else {
-                idx = start + 4;
+        let chars: Vec<char> = line.iter().map(|c| c.ch).collect();
+        let mut start = 0;
+        while start < chars.len() {
+            let is_url = ["http://", "https://"]
+                .iter()
+                .any(|p| chars[start..].iter().copied().take(p.len()).eq(p.chars()));
+            if !is_url {
+                start += 1;
+                continue;
             }
+            let len = chars[start..]
+                .iter()
+                .take_while(|c| !c.is_whitespace() && !"\"'<>()[]{}".contains(**c))
+                .count();
+            let end = start + len - 1;
+            if col >= start && col <= end {
+                let url: String = chars[start..=end].iter().filter(|&&c| c != '\0').collect();
+                return Some((start, end, url));
+            }
+            start = end + 1;
         }
         None
     }
-
-    fn extract_selection(&self, a: (usize, usize), b: (usize, usize)) -> String {
+fn extract_selection(&self, a: (usize, usize), b: (usize, usize)) -> String {
         let (start, end) = if (a.1, a.0) <= (b.1, b.0) { (a, b) } else { (b, a) };
         let max_row = if self.alt_grid.is_some() { self.rows } else { self.scrollback.len() + self.rows };
         let mut lines = Vec::new();
@@ -474,24 +484,56 @@ lines.push(s.trim_end().to_string());
 }
 lines.join("\n")
 }
+fn push_scrollback(&mut self, line: Vec<Cell>) {
+    if self.theme.scrollback_lines == 0 {
+        return;
+    }
+    while self.scrollback.len() >= self.theme.scrollback_lines {
+        self.scrollback.pop_front();
+        while self.prompt_rows.front().copied() == Some(0) {
+            self.prompt_rows.pop_front();
+        }
+        for r in &mut self.prompt_rows {
+            *r = r.saturating_sub(1);
+        }
+    }
+    self.scrollback.push_back(line);
+}
+// Resizes one screen. Returns the lines pushed off the top.
+fn fit(grid: &mut Vec<Vec<Cell>>, cy: usize, cols: usize, rows: usize, blank: Cell) -> Vec<Vec<Cell>> {
+    let drop = (cy + 1).saturating_sub(rows).min(grid.len());
+    let removed: Vec<Vec<Cell>> = grid.drain(..drop).collect();
+    grid.resize(rows, vec![blank; cols]);
+    for row in grid.iter_mut() {
+        row.resize(cols, blank);
+    }
+    removed
+}
 fn resize(&mut self, cols: usize, rows: usize) {
-let (cols, rows) = (cols.max(2), rows.max(2));
-if cols == self.cols && rows == self.rows {
-return;
-}
-let mut ng = vec![vec![self.blank(); cols]; rows];
-for r in 0..rows.min(self.rows) {
-for c in 0..cols.min(self.cols) {
-ng[r][c] = self.grid[r][c];
-}
-}
-self.cols = cols;
-self.rows = rows;
-self.grid = ng;
-self.scroll_top = 0;
-self.scroll_bottom = rows - 1;
-self.cx = self.cx.min(cols - 1);
-self.cy = self.cy.min(rows - 1);
+    let (cols, rows) = (cols.max(2), rows.max(2));
+    if cols == self.cols && rows == self.rows {
+        return;
+    }
+    let blank = self.blank();
+    let removed = Self::fit(&mut self.grid, self.cy, cols, rows, blank);
+    self.cy = self.cy.saturating_sub(removed.len()).min(rows - 1);
+    if let Some(mut main) = self.alt_grid.take() {
+        let lines = Self::fit(&mut main, self.main_cursor.1, cols, rows, blank);
+        self.main_cursor.1 = self.main_cursor.1.saturating_sub(lines.len());
+        for line in lines {
+            self.push_scrollback(line);
+        }
+        self.alt_grid = Some(main);
+    } else {
+        for line in removed {
+            self.push_scrollback(line);
+        }
+    }
+    self.cols = cols;
+    self.rows = rows;
+    self.scroll_top = 0;
+    self.scroll_bottom = rows - 1;
+    self.cx = self.cx.min(cols - 1);
 }
 fn newline(&mut self) {
 let bot = self.scroll_bottom.min(self.rows - 1);
@@ -625,71 +667,45 @@ impl Perform for TermState {
         }
 
         if intermediates == [b'?'] {
-            if first == 25 {
-                match action {
-                    'h' => self.cursor_visible = true,
-                    'l' => self.cursor_visible = false,
-                    _ => {}
-                }
-                return;
-            }
-            if matches!(first, 1000 | 1002 | 1003) {
-                match action {
-                    'h' => self.mouse_mode = first,
-                    'l' if self.mouse_mode == first => self.mouse_mode = 0,
-                    _ => {}
-                }
-                return;
-            }
-            if first == 1006 {
-                match action {
-                    'h' => self.mouse_sgr = true,
-                    'l' => self.mouse_sgr = false,
-                    _ => {}
-                }
-                return;
-            }
-            if first == 1004 {
-                match action {
-                    'h' => self.focus_events = true,
-                    'l' => self.focus_events = false,
-                    _ => {}
-                }
-                return;
-            }
-            if first == 2004 {
-                match action {
-                    'h' => self.bracketed_paste = true,
-                    'l' => self.bracketed_paste = false,
-                    _ => {}
-                }
-                return;
-            }
-            if matches!(first, 1049 | 47 | 1047) {
-                match action {
-                    'h' if self.alt_grid.is_none() => {
-                        let old = std::mem::replace(&mut self.grid, vec![vec![blank; self.cols]; self.rows]);
-                        self.alt_grid = Some(old);
-                        self.saved_cursor = (self.cx, self.cy);
-                        self.cx = 0;
-                        self.cy = 0;
-                        self.scroll_offset = 0;
-                    }
-                    'l' => {
-                        if let Some(orig) = self.alt_grid.take() {
-                            self.grid = orig;
-                            self.resize(self.cols, self.rows);
-                            self.cx = self.saved_cursor.0.min(self.cols - 1);
-                            self.cy = self.saved_cursor.1.min(self.rows - 1);
+            if action == 'h' || action == 'l' {
+                let on = action == 'h';
+                for &mode in &p {
+                    match mode {
+                        1 => self.app_cursor = on,
+                        25 => self.cursor_visible = on,
+                        1000 | 1002 | 1003 => {
+                            if on {
+                                self.mouse_mode = mode;
+                            } else if self.mouse_mode == mode {
+                                self.mouse_mode = 0;
+                            }
                         }
+                        1004 => self.focus_events = on,
+                        1006 => self.mouse_sgr = on,
+                        2004 => self.bracketed_paste = on,
+                        47 | 1047 | 1049 => {
+                            if on && self.alt_grid.is_none() {
+                                let fresh = vec![vec![blank; self.cols]; self.rows];
+                                self.alt_grid = Some(std::mem::replace(&mut self.grid, fresh));
+                                self.main_cursor = (self.cx, self.cy);
+                                self.cx = 0;
+                                self.cy = 0;
+                                self.scroll_offset = 0;
+                            } else if !on {
+                                if let Some(orig) = self.alt_grid.take() {
+                                    self.grid = orig;
+                                    self.cx = self.main_cursor.0.min(self.cols - 1);
+                                    self.cy = self.main_cursor.1.min(self.rows - 1);
+                                }
+                            }
+                        }
+                        _ => {}
                     }
-                    _ => {}
                 }
             }
             return;
         }
-
-        match action {
+match action {
             'A' => self.cy = self.cy.saturating_sub(first.max(1) as usize),
             'B' => self.cy = (self.cy + first.max(1) as usize).min(self.rows - 1),
             'C' => self.cx = (self.cx + first.max(1) as usize).min(self.cols - 1),
@@ -702,15 +718,6 @@ impl Perform for TermState {
                 self.cx = c.min(self.cols - 1);
             }
             'J' => match first {
-                2 | 3 => {
-                    if first == 3 {
-                        self.scrollback.clear();
-                        self.scroll_offset = 0;
-                    }
-                    self.grid = vec![vec![blank; self.cols]; self.rows];
-                    self.cx = 0;
-                    self.cy = 0;
-                }
                 0 => {
                     for c in self.cx..self.cols {
                         self.grid[self.cy][c] = blank;
@@ -719,9 +726,27 @@ impl Perform for TermState {
                         self.grid[r] = vec![blank; self.cols];
                     }
                 }
+                1 => {
+                    for r in 0..self.cy {
+                        self.grid[r] = vec![blank; self.cols];
+                    }
+                    for c in 0..=self.cx.min(self.cols - 1) {
+                        self.grid[self.cy][c] = blank;
+                    }
+                }
+                2 => self.grid = vec![vec![blank; self.cols]; self.rows],
+                3 => {
+                    let gone = self.scrollback.len();
+                    self.scrollback.clear();
+                    self.scroll_offset = 0;
+                    self.prompt_rows.retain(|&r| r >= gone);
+                    for r in &mut self.prompt_rows {
+                        *r -= gone;
+                    }
+                }
                 _ => {}
             },
-            'K' => match first {
+'K' => match first {
                 0 => for c in self.cx..self.cols {
                     self.grid[self.cy][c] = blank;
                 },
@@ -796,26 +821,34 @@ impl Perform for TermState {
                 }
             }
             'S' => {
-                let n = (first.max(1) as usize).min(self.rows);
-                for _ in 0..n {
-                    let top = self.grid.remove(0);
-                    if self.alt_grid.is_none() && self.theme.scrollback_lines > 0 {
-                        if self.scrollback.len() >= self.theme.scrollback_lines {
-                            self.scrollback.pop_front();
-                        }
-                        self.scrollback.push_back(top);
+                let bot = self.scroll_bottom.min(self.rows - 1);
+                let top = self.scroll_top.min(bot);
+                for _ in 0..(first.max(1) as usize).min(bot - top + 1) {
+                    let line = self.grid.remove(top);
+                    if top == 0 && self.alt_grid.is_none() {
+                        self.push_scrollback(line);
                     }
-                    self.grid.push(vec![blank; self.cols]);
+                    self.grid.insert(bot, vec![blank; self.cols]);
                 }
             }
             'T' => {
-                let n = (first.max(1) as usize).min(self.rows);
-                for _ in 0..n {
-                    self.grid.pop();
-                    self.grid.insert(0, vec![blank; self.cols]);
+                let bot = self.scroll_bottom.min(self.rows - 1);
+                let top = self.scroll_top.min(bot);
+                for _ in 0..(first.max(1) as usize).min(bot - top + 1) {
+                    self.grid.remove(bot);
+                    self.grid.insert(top, vec![blank; self.cols]);
                 }
             }
-            'm' => {
+            'n' if intermediates.is_empty() => match first {
+                5 => self.reply.extend_from_slice(b"\x1b[0n"),
+                6 => {
+                    let col = self.cx.min(self.cols - 1) + 1;
+                    let pos = format!("\x1b[{};{}R", self.cy + 1, col);
+                    self.reply.extend_from_slice(pos.as_bytes());
+                }
+                _ => {}
+            },
+'m' if intermediates.is_empty() => {
                 if p.is_empty() {
                     self.fg = self.theme.fg;
                     self.bg = self.theme.bg;
@@ -886,9 +919,17 @@ struct Pane {
     state: Arc<Mutex<TermState>>,
     tx: SyncSender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
+    child: Box<dyn Child + Send + Sync>,
     rect: Rect,
     sel_start: Option<(usize, usize)>,
     sel_end: Option<(usize, usize)>,
+}
+
+impl Drop for Pane {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
 }
 
 impl Pane {
@@ -920,7 +961,7 @@ impl Pane {
         }
         cmd.env("TERM", "xterm-256color");
         cmd.env("COLORTERM", "truecolor");
-        let _ = pair.slave.spawn_command(cmd).unwrap();
+        let child = pair.slave.spawn_command(cmd).unwrap();
 
         let state = Arc::new(Mutex::new(TermState::new(cols, rows, theme.clone())));
         let st_bg = state.clone();
@@ -936,6 +977,7 @@ impl Pane {
             }
         });
 
+        let reply_tx = tx.clone();
         thread::spawn(move || {
             let mut parser = Parser::new();
             let mut buf = [0u8; 8192];
@@ -948,6 +990,10 @@ impl Pane {
                     for &b in &buf[..n] {
                         parser.advance(&mut *st, b);
                     }
+                    let reply = std::mem::take(&mut st.reply);
+                    if !reply.is_empty() {
+                        let _ = reply_tx.try_send(reply);
+                    }
                 }
                 let _ = proxy.send_event((id, false));
             }
@@ -959,6 +1005,7 @@ impl Pane {
             state,
             tx,
             master: pair.master,
+            child,
             rect: Rect { x: 0, y: 0, w: 800, h: 500 },
             sel_start: None,
             sel_end: None,
@@ -1111,11 +1158,16 @@ None => (na, true),
 }
 }
 fn send_sgr_mouse(p: &mut Pane, btn: u8, col: usize, row: usize, pressed: bool) {
-    let suffix = if pressed { 'M' } else { 'm' };
-    let seq = format!("\x1b[<{};{};{}{}", btn, col + 1, row + 1, suffix);
-    p.write_bytes(seq.as_bytes());
+    let sgr = p.state.lock().unwrap().mouse_sgr;
+    if sgr {
+        let suffix = if pressed { 'M' } else { 'm' };
+        let seq = format!("\x1b[<{};{};{}{}", btn, col + 1, row + 1, suffix);
+        p.write_bytes(seq.as_bytes());
+    } else if col < 223 && row < 223 {
+        let b = if pressed { btn } else { 3 };
+        p.write_bytes(&[0x1b, b'[', b'M', b + 32, col as u8 + 33, row as u8 + 33]);
+    }
 }
-
 fn paste_to_pane(p: &mut Pane, data: &[u8]) {
     if data.is_empty() {
         return;
@@ -1129,7 +1181,11 @@ fn paste_to_pane(p: &mut Pane, data: &[u8]) {
     if bp {
         out.extend_from_slice(b"\x1b[200~");
     }
-    out.extend_from_slice(data);
+    if bp {
+        out.extend(data.iter().copied().filter(|&b| b != 0x1b));
+    } else {
+        out.extend_from_slice(data);
+    }
     if bp {
         out.extend_from_slice(b"\x1b[201~");
     }
@@ -1317,6 +1373,8 @@ struct App {
     selecting: bool,
     is_selecting: Arc<AtomicBool>,
     scrollbar_drag: bool,
+    mouse_down: bool,
+    mouse_cell: Option<(usize, usize)>,
     sel_start: Option<(usize, usize)>,
     sel_end: Option<(usize, usize)>,
     last_click: Option<(Instant, usize, usize, u8)>,
@@ -1416,8 +1474,13 @@ impl App {
         self.selecting = false;
         self.is_selecting.store(false, Ordering::Relaxed);
         self.tab_rename = None;
+        if let Some(cur) = self.tabs.get_mut(self.active_tab) {
+            cur.sel_start = self.sel_start;
+            cur.sel_end = self.sel_end;
+        }
         self.tabs.remove(idx);
         if self.tabs.is_empty() { event_loop.exit(); return; }
+        if idx < self.active_tab { self.active_tab -= 1; }
         if self.active_tab >= self.tabs.len() { self.active_tab = self.tabs.len() - 1; }
         self.sel_start = self.tabs[self.active_tab].sel_start;
         self.sel_end = self.tabs[self.active_tab].sel_end;
@@ -1602,6 +1665,12 @@ fn rasterize_glyph(fonts: &[Font], ch: char, size: f32) -> (Metrics, Vec<u8>) {
         let _ = surf.resize(nw, nh);
         let Ok(mut buf) = surf.buffer_mut() else { return };
         buf.fill(0x27272a);
+        if w < MENU_W + 2 || h < MENU_ITEMS.len() * MENU_ROW_H + 10 {
+            self.menu = None;
+        }
+        if w < 132 || h < 80 {
+            self.tab_menu = None;
+        }
 
         let mut panes = Vec::new();
         self.tabs[self.active_tab].root.collect_panes(&mut panes);
@@ -2207,6 +2276,30 @@ m.hover = None;
 if old != m.hover { win.request_redraw(); }
 return;
 }
+if !self.selecting && !self.mods.state().shift_key() {
+    let (pad, cw, ch) = (self.theme.padding, self.cell_w, self.cell_h);
+    let (down, last) = (self.mouse_down, self.mouse_cell);
+    let mut moved = None;
+    self.with_active_pane(|p| {
+        let r_ = p.rect;
+        if px < r_.x || px >= r_.x + r_.w || py < r_.y || py >= r_.y + r_.h {
+            return;
+        }
+        let (mm, c, r) = {
+            let st = p.state.lock().unwrap();
+            let c = (px.saturating_sub(r_.x + pad) / cw).min(st.cols - 1);
+            let r = (py.saturating_sub(r_.y + pad) / ch).min(st.rows - 1);
+            (st.mouse_mode, c, r)
+        };
+        if (mm == 1003 || (mm == 1002 && down)) && last != Some((c, r)) {
+            send_sgr_mouse(p, if down { 32 } else { 35 }, c, r, true);
+            moved = Some((c, r));
+        }
+    });
+    if moved.is_some() {
+        self.mouse_cell = moved;
+    }
+}
 if self.selecting {
 let (pad, cw, ch) = (self.theme.padding, self.cell_w, self.cell_h);
 let mut new_end = None;
@@ -2365,6 +2458,7 @@ if !self.mods.state().shift_key() {
                 if mm != 0 {
                     send_sgr_mouse(p, 0, c, r, true);
                     sgr_redraw = true;
+                    self.mouse_down = true;
                 }
             }
         }
@@ -2430,6 +2524,7 @@ w.request_redraw();
 }
 }
 (MouseButton::Left, ElementState::Released) => {
+self.mouse_down = false;
 if !self.selecting && !self.mods.state().shift_key() {
     let (px, py) = self.cursor_px;
     let (pad, cw, ch) = (self.theme.padding, self.cell_w, self.cell_h);
@@ -2807,7 +2902,7 @@ let bytes: Option<Vec<u8>> = if kbd_flags != 0 && csi_mod > 1 {
         Key::Named(NamedKey::Tab) => Some(format!("\x1b[9;{csi_mod}u").into_bytes()),
         Key::Named(NamedKey::Backspace) => Some(format!("\x1b[127;{csi_mod}u").into_bytes()),
         Key::Named(NamedKey::Escape) => Some(format!("\x1b[27;{csi_mod}u").into_bytes()),
-        Key::Character(s) => {
+        Key::Character(s) if ctrl || alt => {
             if let Some(ch) = s.chars().next() {
                 let code = ch.to_lowercase().next().unwrap_or(ch) as u32;
                 Some(format!("\x1b[{code};{csi_mod}u").into_bytes())
@@ -2824,7 +2919,9 @@ Key::Named(NamedKey::Enter) => Some(b"\r".to_vec()),
 Key::Named(NamedKey::Backspace) if alt => Some(b"\x1b\x7f".to_vec()),
 Key::Named(NamedKey::Backspace) if ctrl => Some(b"\x17".to_vec()),
 Key::Named(NamedKey::Backspace) => Some(b"\x7f".to_vec()),
+Key::Named(NamedKey::Tab) if shift => Some(b"\x1b[Z".to_vec()),
 Key::Named(NamedKey::Tab) => Some(b"\t".to_vec()),
+Key::Named(NamedKey::Space) if ctrl => Some(vec![0]),
 Key::Named(NamedKey::Space) if alt => Some(b"\x1b ".to_vec()),
 Key::Named(NamedKey::Space) => Some(b" ".to_vec()),
 Key::Named(NamedKey::Escape) => Some(b"\x1b".to_vec()),
@@ -2856,6 +2953,7 @@ Key::Named(NamedKey::F9) => Some(b"\x1b[20~".to_vec()),
 Key::Named(NamedKey::F10) => Some(b"\x1b[21~".to_vec()),
 Key::Named(NamedKey::F11) => Some(b"\x1b[23~".to_vec()),
 Key::Named(NamedKey::F12) => Some(b"\x1b[24~".to_vec()),
+Key::Character(ref s) if ctrl && matches!(s.as_str(), "[" | "\\" | "]") => Some(vec![s.as_bytes()[0] - 0x40]),
 Key::Character(ref s) if ctrl && !shift => {
 let b = s.as_bytes().first().copied().unwrap_or(0).to_ascii_lowercase();
 if (b'a'..=b'z').contains(&b) { Some(vec![b - b'a' + 1]) } else { None }
@@ -2874,8 +2972,16 @@ self.is_selecting.store(false, Ordering::Relaxed);
 self.sel_start = None;
 self.sel_end = None;
 self.with_active_pane(|p| {
-p.state.lock().unwrap().scroll_offset = 0;
-p.write_bytes(&b);
+let app_cursor = {
+    let mut st = p.state.lock().unwrap();
+    st.scroll_offset = 0;
+    st.app_cursor
+};
+let mut out = b.clone();
+if app_cursor && out.len() == 3 && out.starts_with(b"\x1b[") && b"ABCDHF".contains(&out[2]) {
+    out[1] = b'O';
+}
+p.write_bytes(&out);
 });
 }
 }
@@ -2928,6 +3034,8 @@ cursor_px: (0, 0),
 selecting: false,
         is_selecting,
 scrollbar_drag: false,
+        mouse_down: false,
+        mouse_cell: None,
 sel_start: None,
 sel_end: None,
 last_click: None,
