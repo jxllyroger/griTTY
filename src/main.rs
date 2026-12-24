@@ -331,6 +331,7 @@ struct TermState {
     app_cursor: bool,
     main_cursor: (usize, usize),
     reply: Vec<u8>,
+    last_char: Option<char>,
     cursor_visible: bool,
     cursor_style: CursorStyle,
     title: Option<String>,
@@ -375,6 +376,7 @@ impl TermState {
     app_cursor: false,
     main_cursor: (0, 0),
     reply: Vec::new(),
+            last_char: None,
             cursor_visible: true,
             cursor_style,
             bell_until: None,
@@ -560,6 +562,7 @@ if self.cy == bot {
 }
 impl Perform for TermState {
     fn print(&mut self, c: char) {
+        self.last_char = Some(c);
         self.scroll_offset = 0;
         let w = char_width(c);
         if self.cx + w > self.cols {
@@ -837,6 +840,14 @@ match action {
                 for _ in 0..(first.max(1) as usize).min(bot - top + 1) {
                     self.grid.remove(bot);
                     self.grid.insert(top, vec![blank; self.cols]);
+                }
+            }
+            'b' if intermediates.is_empty() => {
+                if let Some(c) = self.last_char {
+                    // capped at one screenful, so a huge count can't hang the parser
+                    for _ in 0..(first.max(1) as usize).min(self.cols * self.rows) {
+                        self.print(c);
+                    }
                 }
             }
             'n' if intermediates.is_empty() => match first {
